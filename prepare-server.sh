@@ -5,9 +5,10 @@
 #   apt-get update && apt-get install -y git
 #   git clone https://github.com/ussti/tg-agent-init.git && cd tg-agent-init && ./prepare-server.sh
 #
-# It installs what install-server.sh needs (system packages, Node.js, browser libraries,
-# bun, Claude Code, GitHub CLI), creates a separate Unix user for the agent (Claude Code
-# does not run without confirmations as root) and copies this repo into that user's home.
+# It installs what install-server.sh needs (system packages, a swap file, Node.js, browser
+# libraries, bun, Claude Code, GitHub CLI), creates a separate Unix user for the agent
+# (Claude Code does not run without confirmations as root) and copies this repo into that
+# user's home.
 # Safe to re-run: anything already in place is kept.
 #
 # Usage: prepare-server.sh [user]     (default user: agent)
@@ -28,7 +29,7 @@ say() { echo "[prepare] $*"; }
 die() { echo "[prepare] ERROR: $*" >&2; exit 1; }
 
 case "${1:-}" in
-  -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
 esac
 AGENT_USER="${1:-agent}"
 
@@ -50,6 +51,10 @@ say "system packages"
 apt-get update -q > /dev/null
 apt-get install -y -q "${APT_PACKAGES[@]}" > /dev/null
 systemctl enable --now cron > /dev/null 2>&1 || true
+
+# Each Claude session (the bot, every Desktop chat over SSH) is a process; swap keeps a
+# memory spike from killing the bot on a small server.
+bash "$KIT_DIR/ensure-swap.sh"
 
 node_major() { node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
 if [ "$(node_major)" -lt "$NODE_MAJOR_MIN" ]; then
