@@ -36,6 +36,11 @@ Read it with `sudo cat`; never `source` it.
   packages and system files.
 - Diagnosis order: service state -> recent journal -> agent logs -> config -> code.
 - Updating an agent: `sudo -u <user> -H bash -lc 'cd ~/tg-agent-init && ./update.sh'`.
+- Agent restarts on its own, the journal shows it killed for memory (`oom`, `Killed`),
+  or `free -h` shows no swap: each Claude session (the bot, every Desktop chat over SSH)
+  is a process. Turn swap on from your root-owned kit:
+  `sudo git -C /opt/agent-doctor/kit pull && sudo bash /opt/agent-doctor/kit/ensure-swap.sh`.
+  Safe to re-run; it only reports when swap is already on.
 
 ## Rules
 
