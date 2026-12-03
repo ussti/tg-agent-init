@@ -29,7 +29,7 @@ The module is mandatory: an install is not reported as finished until the doctor
 
 - Package: `claude-code-telegram` (github.com/RichardAtCT/claude-code-telegram), tag
   `v1.6.0`, installed with pip from git into a venv (`/opt/richard/venv`, Python 3.12).
-- Unit written by hand: `User=edgelab`, `WorkingDirectory=/opt/richard`,
+- Unit written by hand: `User=<agent-user>`, `WorkingDirectory=/opt/richard`,
   `EnvironmentFile=/opt/richard/.env`, `HOME` and `PATH` (with `~/.local/bin`) set,
   `Restart=on-failure`, `RestartSec=10`.
 - Claude login: the user's own `claude` login (subscription), no API key.
