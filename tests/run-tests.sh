@@ -83,6 +83,7 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 check "ensure-swap tests" bash "$KIT/tests/ensure-swap.test.sh"
+check "auth-monitor tests" bash "$KIT/tests/auth-monitor.test.sh"
 
 echo "== 3. ratewatch"
 check "ratewatch tests" bash "$KIT/server/tests/ratewatch.test.sh"
@@ -194,8 +195,13 @@ check "install-server ends with the doctor step" \
   grep -q '^== Agent is up. One step left: the doctor' "$WORK/install.log"
 check "install-server: doctor hint is non-fatal" bash -c \
   "tail -1 '$KIT/install-server.sh' | grep -q 'doctor-hint.sh.*|| true'"
-check "installer does not ask model, folder, port or long-lived token" bash -c \
-  "! grep -Eq 'Claude model for the agent|Model name for the identity|Where to create the agent|Local webhook port|long-lived token' '$KIT/install-server.sh'"
+check "installer does not ask model, folder or port" bash -c \
+  "! grep -Eq 'Claude model for the agent|Model name for the identity|Where to create the agent|Local webhook port' '$KIT/install-server.sh'"
+# The Claude login step offers a setup-token first; empty Enter (exit 2) falls back to /login.
+check "installer: setup-token step is skippable and falls back to /login" bash -c \
+  "grep -q 'set-claude-token.sh' '$KIT/install-server.sh' \
+   && grep -q '\"\$rc\" = 2' '$KIT/install-server.sh' \
+   && grep -q 'Fallback: log in with /login' '$KIT/install-server.sh'"
 # Port not given: the installer skips a busy port and takes the next free one.
 BUSY_PORT=18095
 python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',$BUSY_PORT)); s.listen(); time.sleep(120)" &
