@@ -442,11 +442,34 @@ if [ "$NONINTERACTIVE" != "1" ]; then
   done
 fi
 
-if [ -z "$OAUTH" ] && [ ! -f "$CLAUDE_CONFIG_DIR/.credentials.json" ]; then
+# Claude login. Preferred: a 'claude setup-token' token (lives about a year). /login works
+# too but lives about a month and then every message fails with "Please run /login";
+# auth-monitor alerts the owner in both cases.
+SET_TOKEN="$AGENT_WS/bin/set-claude-token.sh"
+if [ -z "$OAUTH" ] && [ ! -f "$SECRETS_DIR/claude-auth.conf" ]; then
   echo
-  echo "Claude Code is not logged in for this agent. In another terminal run:"
+  echo "Claude Code needs a login for this agent. Recommended: a long-lived token."
+  echo "On any computer with Claude Code run:  claude setup-token"
+  echo "and paste the token below (hidden). It lasts about a year."
+  echo "Empty Enter = use /login instead (lasts about a month, then the bot stops)."
+  if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ]; then
+    while :; do
+      rc=0; bash "$SET_TOKEN" >/dev/null || rc=$?
+      [ "$rc" = 0 ] && { say "Claude token saved"; break; }
+      [ "$rc" = 2 ] && break  # empty Enter: go on with /login
+      read -r -p "Try the token again? [Y/n] " yn || yn=n
+      case "$yn" in n|N) break ;; esac
+    done
+  fi
+fi
+if [ -z "$OAUTH" ] && [ ! -f "$SECRETS_DIR/claude-auth.conf" ] \
+   && [ ! -f "$CLAUDE_CONFIG_DIR/.credentials.json" ]; then
+  echo
+  echo "Fallback: log in with /login. In another terminal run:"
   echo "    CLAUDE_CONFIG_DIR=\"$CLAUDE_CONFIG_DIR\" claude"
   echo "then type /login, finish the login, exit with /exit."
+  echo "This login lasts about a month. To switch to a year-long token later:"
+  echo "    bash $SET_TOKEN"
   if [ "$NONINTERACTIVE" != "1" ]; then
     read -r -p "Press Enter when done (or Ctrl-C to stop here) " _ || true
   fi
