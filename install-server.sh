@@ -440,6 +440,16 @@ if [ "$NONINTERACTIVE" != "1" ]; then
       *) say "later: $AGENT_WS/kit/bin/agent-login $svc" ;;
     esac
   done
+  # Off-host backup needs the GitHub login above; the hourly snapshot then also goes
+  # to a private repo (server/bin/backup-github.sh).
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    read -r -p "Back up the agent to a private GitHub repo every hour? [Y/n] " yn || yn=n
+    case "$yn" in
+      n|N) say "later: $AGENT_WS/bin/backup-github.sh setup" ;;
+      *) bash "$AGENT_WS/bin/backup-github.sh" setup \
+           || say "WARN: backup not set up; later: $AGENT_WS/bin/backup-github.sh setup" ;;
+    esac
+  fi
 fi
 
 # Claude login. Preferred: a 'claude setup-token' token (lives about a year). /login works

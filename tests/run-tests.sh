@@ -55,7 +55,8 @@ done < <(find "$KIT/server" "$KIT/scripts" "$KIT/core/hooks" "$KIT/core/scripts"
 check "python syntax" python3 -m py_compile "$KIT/scripts/render-template.py" \
   "$KIT/server/hooks/silent-reply-check.py" "$KIT/server/fleet/mcp-smoke.py" \
   "$KIT/tests/fake-brain-mcp.py" "$KIT/scripts/bump-versions.py" \
-  "$KIT/scripts/migrate-ws-settings.py"
+  "$KIT/scripts/migrate-ws-settings.py" \
+  "$KIT/server/bin/secret-scan.py"
 check "node --check cross-surface.mjs" node --check "$KIT/core/hooks/cross-surface.mjs"
 find "$KIT" -name __pycache__ -type d -exec find {} -delete \; 2>/dev/null || true
 if python3 -c 'import yaml' 2>/dev/null; then
@@ -84,6 +85,7 @@ fi
 
 check "ensure-swap tests" bash "$KIT/tests/ensure-swap.test.sh"
 check "auth-monitor tests" bash "$KIT/tests/auth-monitor.test.sh"
+check "backup-github tests" bash "$KIT/tests/backup-github.test.sh"
 
 echo "== 3. ratewatch"
 check "ratewatch tests" bash "$KIT/server/tests/ratewatch.test.sh"
