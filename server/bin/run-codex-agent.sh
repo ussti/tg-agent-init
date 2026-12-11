@@ -25,6 +25,7 @@ WORKDIR="${PLUGIN_DIR:?PLUGIN_DIR unset}"
 LIBRARY_DIR="${LIBRARY_DIR:?LIBRARY_DIR unset}"
 LOG_DIR="${LOG_DIR:?LOG_DIR unset}"
 WEBHOOK_PORT="${TELEGRAM_WEBHOOK_PORT:-8089}"
+REAP_GRACE_S="${CODEX_REAP_GRACE_S:-5}"  # seconds before SIGKILL of leftovers
 CHANNEL_CONF="$(channel_conf)"
 KEYS_CONF="$(keys_conf)"
 CODEX_HOME_DIR="$(codex_home)"
@@ -143,6 +144,16 @@ log "reaping leftover plugin processes"
 for pid in $(bun_pids) $(codex_pids); do kill "$pid" 2>/dev/null || true; done
 tmux kill-session -t "$SESSION" 2>/dev/null || true
 sleep 2
+# An orphaned plugin whose MCP stdin closed can spin and ignore SIGTERM; left
+# alive it keeps polling Telegram next to the new one. Escalate after a grace.
+for _ in $(seq "$REAP_GRACE_S"); do
+  [ -z "$(bun_pids)$(codex_pids)" ] && break
+  sleep 1
+done
+for pid in $(bun_pids) $(codex_pids); do
+  log "reap: pid $pid ignored SIGTERM - SIGKILL"
+  kill -9 "$pid" 2>/dev/null || true
+done
 
 # 3. Config and instructions from the installed kit.
 bash "$HERE/codex-config.sh"
