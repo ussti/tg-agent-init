@@ -108,7 +108,8 @@ codex_pids() {
   local pid
   for pid in $(ps -eo pid,user,args 2>/dev/null \
       | awk -v u="$RUN_USER" '$2 == u && $0 ~ /codex/ {print $1}'); do
-    tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null \
+    # 2>/dev/null first: a process gone since ps makes the < redirect itself fail.
+    tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" \
       | grep -qxF "CODEX_HOME=$CODEX_HOME_DIR" && printf '%s\n' "$pid"
   done
   return 0
