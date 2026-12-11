@@ -76,3 +76,21 @@ github_private() {
   gh="$(PATH="$PATH:$HOME/.local/bin" command -v gh)" || return 1
   "$gh" repo view "$1" --json isPrivate --jq .isPrivate 2>/dev/null
 }
+
+# agent_runtime: the harness this agent runs on, from RUNTIME in agent.conf.
+# Missing means claude (every install before the Codex option). Anything else
+# than claude|codex is an error, so a typo never silently picks a harness.
+agent_runtime() {
+  local rt="${RUNTIME:-claude}"
+  case "$rt" in
+    claude|codex) printf '%s' "$rt" ;;
+    *) echo "[tg-agent] FATAL: unknown RUNTIME '$rt' in agent.conf (claude|codex)" >&2; return 1 ;;
+  esac
+}
+
+# codex_home: per-agent CODEX_HOME (config, login, sessions). Never ~/.codex,
+# so two agents of one user do not share threads or logins.
+codex_home() { printf '%s' "${CODEX_HOME:-${AGENT_WS:?AGENT_WS unset}/codex-home}"; }
+
+# codex_thread_file: where the SessionStart hook records the live thread id.
+codex_thread_file() { printf '%s/state/codex-thread' "${AGENT_WS:?AGENT_WS unset}"; }

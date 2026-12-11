@@ -14,6 +14,12 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/lib.sh"
 load_agent_conf
 
+# Codex agents have their own launcher; this file stays the Claude path.
+RUNTIME_NAME="$(agent_runtime)" || exit 1
+if [ "$RUNTIME_NAME" = codex ]; then
+  exec "$HERE/run-codex-agent.sh"
+fi
+
 SESSION="${PLUGIN_SESSION_NAME:?PLUGIN_SESSION_NAME unset}"
 WORKDIR="${PLUGIN_DIR:?PLUGIN_DIR unset}"
 CLAUDE_BIN="${CLAUDE_BIN:?CLAUDE_BIN unset}"
