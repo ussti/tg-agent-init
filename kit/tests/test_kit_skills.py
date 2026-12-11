@@ -1,16 +1,23 @@
 """Behaviour tests for kit skills: yt-transcript fallback, reminders path, descriptions."""
+import importlib.util
+import json
 import os
 import re
 import stat
+import sys
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import ModuleType
 
 SKILLS = Path(__file__).resolve().parents[1] / "skills"
 YT = SKILLS / "media" / "youtube-transcript" / "scripts" / "yt-transcript.sh"
 REMINDERS = SKILLS / "system" / "quick-reminders" / "scripts" / "reminders.sh"
 SITE_LOGIN = SKILLS / "office" / "site-login" / "site-login"
+FINANCE = SKILLS / "office" / "finance" / "finance-table"
 SECRET = "sk-test-SECRET-123"
 
 # skill -> skills its "Not for ... use X" lines must point to.
@@ -27,6 +34,7 @@ DISAMBIGUATION = {
     "agent-introspection": ["learnings"],
     "skill-creator": ["skill-finder"],
     "skill-finder": ["skill-creator"],
+    "finance": ["gws"],
 }
 
 
@@ -262,6 +270,151 @@ class SiteLoginTest(unittest.TestCase):
     def test_list_without_profiles_is_empty(self) -> None:
         res = self.run_tool("list")
         self.assertEqual((res.returncode, res.stdout), (0, ""))
+
+
+def load_finance() -> ModuleType:
+    """Import finance-table (no .py suffix) as a module."""
+    loader = SourceFileLoader("finance_table", str(FINANCE))
+    spec = importlib.util.spec_from_loader("finance_table", loader)
+    assert spec
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["finance_table"] = module  # dataclasses look the module up here
+    loader.exec_module(module)
+    return module
+
+
+class FinanceTableTest(unittest.TestCase):
+    """finance-table: offline layout, ledger formulas, row validation, statement matching."""
+
+    ft = load_finance()
+    good = {"Дата": "2026-12-05", "Тип": "Расходы", "Категория": "Такси", "Сумма": 1200,
+            "Счет": "Основная карта", "Откуда": "чат"}
+
+    def test_layout_only_runs_offline(self) -> None:
+        res = subprocess.run([str(FINANCE), "create", "--layout-only"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        tabs = json.loads(res.stdout)["tabs"]
+        self.assertEqual(tabs[:2], ["Как пользоваться", "Итоги года"])
+        self.assertEqual(tabs[2:14], self.ft.MONTHS)
+        self.assertEqual(tabs[14:], ["Операции", "Категории", "Балансы", "Подписки",
+                                     "Настройки"])
+
+    def test_ledger_refs_are_whole_columns(self) -> None:
+        # Bounded refs like 'Операции'!$D$5:$D shift when rows are inserted.
+        bounded = re.compile(r"'Операции'!\$?[A-K]\$?\d")
+        whole = re.compile(r"'Операции'!\$[A-K]:\$[A-K]")
+        cells = [str(c) for t in self.ft.build_layout("RUB", 2026)
+                 for rows in t.values.values() for row in rows for c in row]
+        self.assertEqual([c for c in cells if bounded.search(c)], [])
+        self.assertTrue(any(whole.search(c) for c in cells))
+
+    def test_validate_row_orders_columns(self) -> None:
+        row = self.ft.validate_row({**self.good, "Подкатегория": "до работы"})
+        self.assertEqual(len(row), 11)
+        # The date goes out as a Sheets serial so the row can be written RAW.
+        self.assertEqual(row[:4], [46361, "Расходы", "Такси", 1200])
+        self.assertEqual(row[5], "до работы")
+
+    def test_validate_row_rejects_bad_input(self) -> None:
+        bad = [
+            {**self.good, "Сумма": "1200"},
+            {**self.good, "Сумма": -5},
+            {**self.good, "Сумма": float("nan")},
+            {**self.good, "Тип": "Трата"},
+            {**self.good, "Откуда": "банк"},
+            {**self.good, "Дата": "05.12.2026"},
+            {**self.good, "Дата": "20261205"},
+            {**self.good, "Сумма ": 1},
+            {**self.good, "Категория": "Такси*"},
+            {k: v for k, v in self.good.items() if k != "Счет"},
+            {**self.good, "Исходная сумма": 15, "Валюта": "USD", "Курс": 80},
+            {**self.good, "Исходная сумма": 15, "Валюта": "USD"},
+            {**self.good, "Валюта": "USD"},
+            ["not", "an", "object"],
+        ]
+        for row in bad:
+            with self.assertRaises(ValueError, msg=row):
+                self.ft.validate_row(row)
+
+    def test_validate_row_checks_category_against_its_kind(self) -> None:
+        cats = {"Расходы": {"Такси"}, "Поступления": {"Зарплата"}}
+        self.ft.validate_row(self.good, cats)
+        with self.assertRaises(ValueError):
+            self.ft.validate_row({**self.good, "Категория": "Такcи"}, cats)
+        with self.assertRaises(ValueError):
+            self.ft.validate_row({**self.good, "Тип": "Поступления"}, cats)
+
+    def test_validate_row_accepts_consistent_rate(self) -> None:
+        row = {**self.good, "Исходная сумма": 15, "Валюта": "USD", "Курс": 0.0125}
+        self.assertEqual(self.ft.validate_row(row)[6:9], [15, "USD", 0.0125])
+
+    def test_records_convert_serial_dates_and_skip_blank_rows(self) -> None:
+        values = [[46361, "Расходы", "Такси", 1200], [], ["", "", ""]]
+        recs = self.ft.to_records(values)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual((recs[0]["row"], recs[0]["Дата"]), (5, "2026-12-05"))
+
+    def test_match_by_account_amount_and_two_days(self) -> None:
+        import datetime as dt
+        base = {"Тип": "Расходы", "Откуда": "чат", "Счет": "Основная карта"}
+        recs = [
+            {**base, "row": 5, "Дата": "2026-12-03", "Сумма": 1200},
+            {**base, "row": 6, "Дата": "2026-12-01", "Сумма": 1200},
+            {**base, "row": 7, "Дата": "2026-12-05", "Сумма": 1200, "Счет": "Наличные"},
+            {**base, "row": 8, "Дата": "2026-12-06", "Сумма": 960, "Исходная сумма": 1200,
+             "Счет": "основная карта"},
+            {**base, "row": 9, "Дата": "2026-12-05", "Сумма": 1200, "Откуда": "чат+выписка"},
+            {**base, "row": 10, "Дата": "2026-12-05", "Сумма": 1200, "Тип": "Поступления"},
+            {**base, "row": 11, "Дата": "2026-12-05", "Сумма": 1225},
+            {**base, "row": 12, "Дата": "2026-12-05", "Сумма": 1300},
+        ]
+        day = dt.date(2026, 12, 5)
+        found = self.ft.match_rows(recs, day, -1200, "Основная карта", direction="out")
+        self.assertEqual([r["row"] for r in found], [5, 8, 11])
+        found = self.ft.match_rows(recs, day, 1200, "Основная карта", direction="in")
+        self.assertEqual([r["row"] for r in found], [10])
+
+    def test_append_writes_raw_below_last_row_not_into_a_gap(self) -> None:
+        import argparse
+        import io
+        api = unittest.mock.MagicMock()
+        api.values().update().execute.return_value = {"updatedRange": "x"}
+        api.get().execute.return_value = {"sheets": []}
+        ledger = [{"row": 5}, {"row": 7}]   # row 6 was cleared by hand
+        cats = {"Расходы": {"Такси"}}
+        with unittest.mock.patch.multiple(
+                self.ft, ledger_api=lambda a: api, spreadsheet_id=lambda a: "sid",
+                read_ledger=lambda a: ledger, read_categories=lambda a, s: cats), \
+                unittest.mock.patch("sys.stdin", io.StringIO(json.dumps([self.good] * 2))):
+            self.ft.append(argparse.Namespace())
+        kwargs = api.values().update.call_args.kwargs
+        self.assertEqual(kwargs["valueInputOption"], "RAW")
+        self.assertEqual(kwargs["range"], "'Операции'!A8:K9")
+        self.assertEqual(kwargs["body"]["values"][0][0], 46361)
+
+    def test_summary_fact_counts_every_category(self) -> None:
+        # The headline fact per Тип must not depend on the category list, so an
+        # entry under a renamed category still reaches the balance.
+        month = next(t for t in self.ft.build_layout("RUB", 2026) if t.title == "Декабрь")
+        facts = [str(c) for rows in month.values.values() for row in rows for c in row
+                 if "SUMIFS" in str(c) and "'Операции'!$C:$C" not in str(c)]
+        self.assertGreaterEqual(len(facts), len(self.ft.KINDS))
+
+    def test_balance_lookup_is_array_and_by_latest_date(self) -> None:
+        # LOOKUP(2,1/cond) only sees an array inside ARRAYFORMULA in Sheets.
+        tab = next(t for t in self.ft.build_layout("RUB", 2026) if t.title == "Балансы")
+        cells = [str(c) for rows in tab.values.values() for row in rows for c in row
+                 if "LOOKUP(2" in str(c)]
+        self.assertTrue(cells)
+        for cell in cells:
+            self.assertTrue(cell.startswith("=ARRAYFORMULA("), cell)
+            self.assertIn("MAXIFS(", cell)
+
+    def test_config_path_follows_agent_ws(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "FINANCE_CONFIG"}
+        with unittest.mock.patch.dict(os.environ, {**env, "AGENT_WS": "/ws"}, clear=True):
+            self.assertEqual(self.ft.config_path(), Path("/ws/core/finance.json"))
 
 
 if __name__ == "__main__":

@@ -44,6 +44,7 @@ optional, Enter skips, add it later with the command shown.
 | research | last30days | optional `BRAVE_API_KEY`, `SCRAPECREATORS_API_KEY` | `agent-keys add brave` / `scrapecreators` |
 | office | gws | Google login (own OAuth client) | `agent-login google` |
 | office | cal | `CAL_API_KEY` | `agent-keys add cal` |
+| office | finance | Google login (same as gws) | `agent-login google` |
 | media | groq-voice | `GROQ_API_KEY` (free) | `agent-keys add groq` |
 | media | youtube-transcript | optional `TRANSCRIPT_API_KEY` (paid) | `agent-keys add transcriptapi` |
 | dev | senior-brainstorm | none | |

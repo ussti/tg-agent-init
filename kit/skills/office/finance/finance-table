@@ -1,0 +1,1088 @@
+#!/usr/bin/env python3
+"""Create the personal-finance Google Sheet used by the finance skill.
+
+The table is a monthly planner: a year overview, one tab per month with plan and
+fact for five kinds of money flow (income, fixed payments, spending, debts,
+savings), progress bars and charts. Every operation lives in one ledger tab
+(«Операции»), which the agent appends to; all month and year numbers are computed
+from it. Cells the sheet computes are tinted AUTO_COLOR; white cells are input.
+
+Runs on gws-cli's own Python (it holds the Google login); when started with another
+interpreter it re-executes itself there.
+
+Usage:
+    finance-table create [--title T] [--currency RUB] [--year 2026]
+                         [--locale ru_RU] [--timezone Europe/Moscow]
+                         [--account NAME] [--layout-only]
+    finance-table append  < rows.json      # JSON list of ledger rows (objects)
+    finance-table rows   [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+    finance-table match  --date YYYY-MM-DD --amount N --ledger-account NAME
+                         --direction in|out [--days 2]
+    finance-table mark   --row N --source чат+выписка
+
+The spreadsheet id is saved by create to FINANCE_CONFIG (default
+$AGENT_WS/core/finance.json); every other command reads it from there or --id.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import re
+import shutil
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# --- tab names (the skill refers to these exact titles) ---------------------------
+HOWTO = "Как пользоваться"
+YEAR = "Итоги года"
+LEDGER = "Операции"
+CATEGORIES = "Категории"
+BALANCES = "Балансы"
+SUBS = "Подписки"
+SETTINGS = "Настройки"
+MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август",
+          "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+
+# --- the five kinds of money flow; the first one is the only inflow ----------------
+INCOME = "Поступления"
+KINDS = [INCOME, "Платежи", "Расходы", "Долги", "Накопления"]
+SPENDING_KINDS = ["Платежи", "Расходы", "Долги"]
+KIND_HINTS = {
+    INCOME: "все, что пришло",
+    "Платежи": "обязательные и регулярные",
+    "Расходы": "повседневные траты",
+    "Долги": "погашение кредитов и займов",
+    "Накопления": "отложено на цели",
+}
+DEFAULT_CATEGORIES: dict[str, list[str]] = {
+    INCOME: ["Зарплата", "Подработка", "Премии и бонусы", "Фриланс", "Пассивный доход",
+             "Подарки", "Возврат долгов", "Кэшбэк", "Продажа вещей", "Другое"],
+    "Платежи": ["Аренда или ипотека", "Коммунальные услуги", "Связь и интернет",
+                "Подписки", "Страховка", "Налоги", "Обучение", "Другое"],
+    "Расходы": ["Продукты", "Кафе и доставка", "Транспорт", "Такси", "Здоровье", "Спорт",
+                "Красота и уход", "Одежда и обувь", "Дом", "Техника", "Развлечения",
+                "Путешествия", "Подарки", "Дети", "Животные", "Другое"],
+    "Долги": ["Кредит", "Кредитная карта", "Рассрочка", "Долг знакомым", "Другое"],
+    "Накопления": ["Подушка безопасности", "Крупная покупка", "Отпуск", "Инвестиции",
+                   "Другое"],
+}
+
+# --- palette: white = input, AUTO_COLOR = computed (complement of HEADER_COLOR) ----
+FONT = "Nunito"
+HEADER_COLOR = "#2F4A7A"
+AUTO_COLOR = "#F7DDC4"
+TOTAL_COLOR = "#DCE4F2"
+SECTION_COLOR = "#E9EEF7"
+BAR_COLOR = "#2F4A7A"
+CHART_COLORS = ["#2F4A7A", "#E39B5B"]
+LEGEND = "Оранжевые ячейки считаются сами, их не трогай. Белые заполняются."
+
+FMT_MONEY = "#,##0.00"
+FMT_DATE = "dd.mm.yyyy"
+FMT_PCT = "0%"
+FMT_RATE = "#,##0.0000"
+
+# --- ledger ---------------------------------------------------------------------------
+LEDGER_FIELDS = ["Дата", "Тип", "Категория", "Сумма", "Описание", "Подкатегория",
+                 "Исходная сумма", "Валюта", "Курс", "Счет", "Откуда"]
+LEDGER_HEAD = 4
+LEDGER_FIRST = 5
+SOURCES_OF_RECORD = ["чат", "выписка", "чат+выписка", "скриншот"]
+UNCONFIRMED_SOURCES = ("чат", "скриншот")   # entries a statement line may still confirm
+LEDGER_LAST_COL = "K"
+
+LEDGER_RANGE = f"'{LEDGER}'!A:K"
+REQUIRED_FIELDS = ["Дата", "Тип", "Категория", "Сумма", "Счет", "Откуда"]
+NUMBER_FIELDS = ["Сумма", "Исходная сумма", "Курс"]
+SHEETS_EPOCH = dt.date(1899, 12, 30)  # day 0 of Sheets date serials
+MATCH_DAYS = 2           # statement vs chat entry: same account and amount, ±2 days
+AMOUNT_TOLERANCE = 0.005
+LEDGER_GROW = 1000       # rows added when the ledger tab fills up
+MATCH_TOLERANCE = 0.03   # bank conversion differs from the rate stored for a chat entry
+RATE_TOLERANCE = 0.01    # Сумма must equal Исходная сумма / Курс within 1%
+
+# --- categories tab: a (name, monthly plan) column pair per kind ---------------------
+CAT_HEAD = 4
+CAT_FIRST = 5
+CAT_ROWS = 30
+CAT_LAST = CAT_FIRST + CAT_ROWS - 1
+CAT_COLS = {kind: (chr(ord("A") + 3 * i), chr(ord("B") + 3 * i))
+            for i, kind in enumerate(KINDS)}
+ALL_CATS_COL = "P"
+
+# --- settings ----------------------------------------------------------------------
+ACCOUNT_FIRST = 9
+ACCOUNT_ROWS = 15
+ACCOUNT_TYPES = ["банк", "наличные", "крипта", "другое"]
+DEFAULT_ACCOUNTS = [("Основная карта", "банк"), ("Наличные", "наличные")]
+
+# --- month / year tab geometry ------------------------------------------------------
+BAR_ROW = 4              # four progress bars, rows 4..7
+START_ROW = 9            # starting balance
+SUM_HEAD = 10            # summary header; kinds in rows 11..15
+SUM_END = SUM_HEAD + len(KINDS) + 1  # closing balance row
+BLOCK_STARTS = ["A", "F", "K", "P", "U"]  # one 4-column category block per kind
+MONTH_BLOCK_TOP = 20     # month tabs: block title row
+MONTH_LIST_ROWS = 1500   # month tabs: room for the month's operations list
+YEAR_BLOCK_TOP = 22      # year tab: below the month-by-month table
+YEAR_INPUT_COL = "H"     # year tab: year in H3, currency in H4
+MONTH_TABLE_HEAD = 6     # year tab: month table header row (G..N)
+
+YEAR_CELL = f"'{YEAR}'!${YEAR_INPUT_COL}$3"
+CURRENCY_CELL = f"'{SETTINGS}'!$B$4"
+START_BALANCE_CELL = f"'{SETTINGS}'!$B$5"
+
+
+def shift(col: str, n: int) -> str:
+    """Column letter n columns to the right (single letters only)."""
+    return chr(ord(col) + n)
+
+
+def q(title: str) -> str:
+    """Quote a tab title for a formula."""
+    return "'" + title.replace("'", "''") + "'"
+
+
+def lcol(name: str) -> str:
+    """Ledger column letter of a field."""
+    return chr(ord("A") + LEDGER_FIELDS.index(name))
+
+
+def block_rows(top: int) -> tuple[int, int, int, int, int]:
+    """(title, header, total, first, last) rows of a category block starting at top."""
+    return top, top + 1, top + 2, top + 3, top + 3 + CAT_ROWS - 1
+
+
+@dataclass
+class Chart:
+    """An embedded chart anchored on its tab."""
+
+    kind: str                 # "column" or "pie"
+    title: str
+    anchor: str               # top-left cell, e.g. "G3"
+    domain: str               # A1 range on the same tab
+    series: list[str]
+    width: int = 520
+    height: int = 300
+
+
+@dataclass
+class Tab:
+    """One tab: values, styles, number formats, dropdowns, merges and charts."""
+
+    title: str
+    rows: int
+    cols: int
+    frozen: int = 0
+    values: dict[str, list[list[Any]]] = field(default_factory=dict)
+    styles: list[tuple[str, str]] = field(default_factory=list)
+    numbers: list[tuple[str, str]] = field(default_factory=list)
+    dropdowns: list[tuple[str, list[str] | str]] = field(default_factory=list)
+    merges: list[str] = field(default_factory=list)
+    widths: dict[str, int] = field(default_factory=dict)
+    charts: list[Chart] = field(default_factory=list)
+
+    def put(self, a1: str, rows: list[list[Any]], style: str | None = None) -> None:
+        """Write a block of values starting at a1, optionally styled."""
+        self.values[a1] = rows
+        if style:
+            self.styles.append((a1, style))
+
+
+def head(tab: Tab, title: str, legend: str = LEGEND) -> None:
+    """Title in A1 (text or formula) and the colour legend in A2."""
+    tab.put("A1", [[title]], "title")
+    tab.put("A2", [[legend]], "legend")
+
+
+# --- ledger formula helpers ----------------------------------------------------------
+
+def lrng(name: str) -> str:
+    """Whole ledger column of a field.
+
+    Whole columns survive rows being inserted anywhere in the ledger; the title and
+    header cells above the data are text, so SUMIFS and the date filters skip them.
+    """
+    c = lcol(name)
+    return f"{q(LEDGER)}!${c}:${c}"
+
+
+def total(kind: str | None, cat: str | None = None, start: str | None = None,
+          end: str | None = None) -> str:
+    """SUMIFS of ledger amounts by type, category and date in [start, end)."""
+    conds = [f"{lrng('Тип')},{json.dumps(kind, ensure_ascii=False)}" if kind
+             else f'{lrng("Тип")},"<>"']
+    if cat:
+        conds.append(f"{lrng('Категория')},{cat}")
+    if start:
+        conds.append(f'{lrng("Дата")},">="&{start}')
+    if end:
+        conds.append(f'{lrng("Дата")},"<"&{end}')
+    return f"SUMIFS({lrng('Сумма')},{','.join(conds)})"
+
+
+def balance_before(day: str) -> str:
+    """Money on hand before `day`: start balance + inflows - every outflow kind."""
+    outflow = "+".join(total(k, end=day) for k in KINDS[1:])
+    return f"{START_BALANCE_CELL}+{total(INCOME, end=day)}-({outflow})"
+
+
+def bar(value_cell: str) -> str:
+    """Horizontal progress bar for a 0..1 value."""
+    return (f'=IFERROR(SPARKLINE({value_cell},{{"charttype","bar";"max",1;'
+            f'"color1","{BAR_COLOR}"}}),"")')
+
+
+# --- shared month / year blocks ------------------------------------------------------
+
+def add_bars(tab: Tab) -> None:
+    """Four progress bars in A..E over the summary table (plan in B, fact in C)."""
+    r = {k: SUM_HEAD + 1 + i for i, k in enumerate(KINDS)}
+    spend_fact = "+".join(f"C{r[k]}" for k in SPENDING_KINDS)
+    spend_plan = "+".join(f"B{r[k]}" for k in SPENDING_KINDS)
+    bars = [
+        ("Потрачено от поступлений", f"({spend_fact})/C{r[INCOME]}"),
+        ("Поступления от плана", f"C{r[INCOME]}/B{r[INCOME]}"),
+        ("Траты от плана", f"({spend_fact})/({spend_plan})"),
+        ("Накопления от плана", f"C{r['Накопления']}/B{r['Накопления']}"),
+    ]
+    for i, (label, expr) in enumerate(bars):
+        row = BAR_ROW + i
+        tab.put(f"A{row}", [[label]])
+        tab.put(f"B{row}", [[f'=IFERROR({expr},"")']], "auto")
+        tab.put(f"C{row}", [[bar(f"B{row}")]], "auto")
+        tab.merges.append(f"C{row}:E{row}")
+    tab.numbers.append((f"B{BAR_ROW}:B{BAR_ROW + len(bars) - 1}", FMT_PCT))
+
+
+def add_summary(tab: Tab, totals: dict[str, tuple[str, str]], start_formula: str,
+                start_label: str) -> None:
+    """Starting balance, plan/fact per kind and the closing balance."""
+    tab.put(f"A{START_ROW}", [[start_label]], "total")
+    tab.put(f"C{START_ROW}", [[start_formula]], "auto")
+    tab.put(f"A{SUM_HEAD}:D{SUM_HEAD}", [["Тип", "План", "Факт", "Факт − План"]], "header")
+    first, last = SUM_HEAD + 1, SUM_HEAD + len(KINDS)
+    tab.put(f"A{first}:A{last}", [[k] for k in KINDS])
+    tab.put(f"B{first}:D{last}",
+            [[f"={totals[k][0]}", f"={totals[k][1]}", f"=C{first + i}-B{first + i}"]
+             for i, k in enumerate(KINDS)], "auto")
+
+    def closing(c: str) -> str:
+        return f"=$C${START_ROW}+{c}{first}-" + "-".join(f"{c}{r}" for r in range(first + 1,
+                                                                                    last + 1))
+
+    tab.put(f"A{SUM_END}:D{SUM_END}", [["Остаток на конец", closing("B"), closing("C"),
+                                        f"=C{SUM_END}-B{SUM_END}"]], "total")
+    tab.numbers.append((f"B{START_ROW}:D{SUM_END}", FMT_MONEY))
+
+
+PlanFn = Callable[[str, int, int], str]
+
+
+def add_blocks(tab: Tab, top: int, suffix: Callable[[str], str], plan_fn: PlanFn,
+               plan_editable: bool, start: str, end: str) -> dict[str, tuple[str, str]]:
+    """Five category blocks (one per kind) with plan and fact; returns total cells.
+
+    plan_fn(kind, block_row_index, row) gives the plan formula body for one row.
+    """
+    title_r, head_r, total_r, first, last = block_rows(top)
+    totals: dict[str, tuple[str, str]] = {}
+    for kind, col in zip(KINDS, BLOCK_STARTS):
+        plan_c, fact_c, diff_c = shift(col, 1), shift(col, 2), shift(col, 3)
+        name_src = CAT_COLS[kind][0]
+        tab.put(f"{col}{title_r}", [[f"{kind} — {suffix(kind)}"]], "section")
+        tab.merges.append(f"{col}{title_r}:{diff_c}{title_r}")
+        tab.put(f"{col}{head_r}:{diff_c}{head_r}",
+                [["Категория", "План", "Факт", "Факт − План"]], "header")
+        tab.put(f"{col}{total_r}:{diff_c}{total_r}", [[
+            "Итого", f"=SUM({plan_c}{first}:{plan_c}{last})",
+            f"=SUM({fact_c}{first}:{fact_c}{last})",
+            f"={fact_c}{total_r}-{plan_c}{total_r}"]], "total")
+        names, plans, facts = [], [], []
+        for i in range(CAT_ROWS):
+            r = first + i
+            src = f"{q(CATEGORIES)}!{name_src}{CAT_FIRST + i}"
+            names.append([f'=IF({src}="","",{src})'])
+            plans.append([f'=IF(${col}{r}="","",{plan_fn(kind, i, r)})'])
+            facts.append([f'=IF(${col}{r}="","",{total(kind, f"${col}{r}", start, end)})',
+                          f'=IF(${col}{r}="","",{fact_c}{r}-{plan_c}{r})'])
+        tab.put(f"{col}{first}:{col}{last}", names, "auto")
+        tab.put(f"{plan_c}{first}:{plan_c}{last}", plans, None if plan_editable else "auto")
+        tab.put(f"{fact_c}{first}:{diff_c}{last}", facts, "auto")
+        tab.numbers.append((f"{plan_c}{total_r}:{diff_c}{last}", FMT_MONEY))
+        tab.widths[col] = 170
+        # The headline fact counts every entry of the kind, so an entry whose
+        # category was renamed or removed still reaches the balance.
+        totals[kind] = (f"{plan_c}{total_r}", total(kind, None, start, end))
+    return totals
+
+
+# --- tabs ---------------------------------------------------------------------------
+
+def build_month(m: int) -> Tab:
+    """One month: bars, summary, category blocks, charts, the month's operations."""
+    name = MONTHS[m - 1]
+    _, _, _, first, last = block_rows(MONTH_BLOCK_TOP)
+    list_title = last + 3
+    list_head = list_title + 1
+    tab = Tab(name, rows=list_head + MONTH_LIST_ROWS, cols=25)
+    head(tab, f'="{name} "&{YEAR_CELL}')
+    start = f"DATE({YEAR_CELL},{m},1)"
+    end = f"EDATE({start},1)"
+
+    def month_plan(kind: str, i: int, r: int) -> str:
+        return f"N({q(CATEGORIES)}!{CAT_COLS[kind][1]}{CAT_FIRST + i})"
+
+    totals = add_blocks(tab, MONTH_BLOCK_TOP, lambda k: KIND_HINTS[k], month_plan,
+                        plan_editable=True, start=start, end=end)
+    tab.put(f"A{last + 1}", [["План подставляется из листа «Категории», в этом месяце "
+                              "его можно поменять прямо здесь."]], "legend")
+    add_summary(tab, totals, f"={balance_before(start)}", "Стартовый баланс")
+    add_bars(tab)
+
+    tab.put(f"A{list_title}", [["Операции месяца (из листа «Операции»)"]], "section")
+    shown = ["Дата", "Тип", "Категория", "Сумма", "Описание", "Счет"]
+    lc = chr(ord("A") + len(shown) - 1)
+    tab.put(f"A{list_head}:{lc}{list_head}", [shown], "header")
+    cols = ",".join(lrng(f) for f in shown)
+    tab.put(f"A{list_head + 1}", [[
+        f'=IFERROR(SORT(FILTER({{{cols}}},{lrng("Дата")}>={start},'
+        f'{lrng("Дата")}<{end}),1,TRUE),"")']])
+    tab.styles.append((f"A{list_head + 1}:{lc}{list_head + 200}", "auto"))
+    tab.numbers += [(f"A{list_head + 1}:A{list_head + MONTH_LIST_ROWS}", FMT_DATE),
+                    (f"D{list_head + 1}:D{list_head + MONTH_LIST_ROWS}", FMT_MONEY)]
+
+    sum_last = SUM_HEAD + len(KINDS)
+    exp_col = BLOCK_STARTS[KINDS.index("Расходы")]
+    tab.charts += [
+        Chart("column", "План и факт", "G3", f"A{SUM_HEAD}:A{sum_last}",
+              [f"B{SUM_HEAD}:B{sum_last}", f"C{SUM_HEAD}:C{sum_last}"]),
+        Chart("pie", "Расходы по категориям", "P3", f"{exp_col}{first}:{exp_col}{last}",
+              [f"{shift(exp_col, 2)}{first}:{shift(exp_col, 2)}{last}"]),
+    ]
+    return tab
+
+
+def build_year(year: int) -> Tab:
+    """Year overview: inputs, bars, summary, month table, category blocks, charts."""
+    _, _, _, first, last = block_rows(YEAR_BLOCK_TOP)
+    charts_row = last + 4
+    tab = Tab(YEAR, rows=charts_row + 25, cols=25)
+    y = f"${YEAR_INPUT_COL}$3"
+    head(tab, f'="Итоги "&{y}&" года"')
+    lab = shift(YEAR_INPUT_COL, -1)
+    tab.put(f"{lab}3:{lab}4", [["Год"], ["Валюта"]])
+    tab.put(f"{YEAR_INPUT_COL}3", [[year]])
+    tab.put(f"{YEAR_INPUT_COL}4", [[f"={CURRENCY_CELL}"]], "auto")
+    start, end = f"DATE({y},1,1)", f"DATE({y}+1,1,1)"
+
+    mh = MONTH_TABLE_HEAD
+    heads = ["Месяц"] + KINDS + ["Траты всего", "Остаток на конец"]
+    mc = "G"
+    lc = shift(mc, len(heads) - 1)
+    spend_c = shift(mc, len(heads) - 2)
+    tab.put(f"{mc}{mh}:{lc}{mh}", [heads], "header")
+    rows = []
+    for m in range(1, 13):
+        ms = f"DATE({y},{m},1)"
+        me = f"EDATE({ms},1)"
+        r = mh + m
+        line = [f"={total(k, start=ms, end=me)}" for k in KINDS]
+        line.append("=" + "+".join(f"{shift(mc, 1 + KINDS.index(k))}{r}"
+                                   for k in SPENDING_KINDS))
+        line.append(f"={balance_before(me)}")
+        rows.append(line)
+    tab.put(f"{mc}{mh + 1}:{mc}{mh + 12}", [[n] for n in MONTHS])
+    tab.put(f"{shift(mc, 1)}{mh + 1}:{lc}{mh + 12}", rows, "auto")
+    tot = mh + 13
+    tab.put(f"{mc}{tot}:{spend_c}{tot}", [["Итого"] + [
+        f"=SUM({shift(mc, i)}{mh + 1}:{shift(mc, i)}{mh + 12})"
+        for i in range(1, len(heads) - 1)]], "total")
+    tab.numbers.append((f"{shift(mc, 1)}{mh + 1}:{lc}{tot}", FMT_MONEY))
+
+    def year_plan(kind: str, i: int, r: int) -> str:
+        _, _, _, mfirst, _ = block_rows(MONTH_BLOCK_TOP)
+        plan_c = shift(BLOCK_STARTS[KINDS.index(kind)], 1)
+        return "+".join(f"N({q(mn)}!{plan_c}{mfirst + i})" for mn in MONTHS)
+
+    totals = add_blocks(tab, YEAR_BLOCK_TOP, lambda k: "за год", year_plan,
+                        plan_editable=False, start=start, end=end)
+    tab.put(f"A{last + 1}", [["План за год складывается из планов всех месяцев."]], "legend")
+    add_summary(tab, totals, f"={balance_before(start)}", "Баланс на начало года")
+    add_bars(tab)
+
+    exp_col = BLOCK_STARTS[KINDS.index("Расходы")]
+    tab.put(f"A{charts_row - 1}", [["Графики"]], "section")
+    tab.charts += [
+        Chart("column", "Поступления и траты по месяцам", f"A{charts_row}",
+              f"{mc}{mh}:{mc}{mh + 12}",
+              [f"{shift(mc, 1)}{mh}:{shift(mc, 1)}{mh + 12}",
+               f"{spend_c}{mh}:{spend_c}{mh + 12}"], width=620),
+        Chart("pie", "Расходы по категориям за год", f"K{charts_row}",
+              f"{exp_col}{first}:{exp_col}{last}",
+              [f"{shift(exp_col, 2)}{first}:{shift(exp_col, 2)}{last}"]),
+    ]
+    tab.widths.update({mc: 110, lc: 140})
+    return tab
+
+
+def build_ledger(currency: str) -> Tab:
+    """The single ledger every number is computed from."""
+    tab = Tab(LEDGER, rows=3000, cols=len(LEDGER_FIELDS), frozen=LEDGER_HEAD)
+    head(tab, LEDGER)
+    tab.put("A3", [["Каждая операция — одна строка. Сумма в основной валюте = "
+                    "Исходная сумма / Курс."]], "legend")
+    names = [f"Сумма, {currency}" if f == "Сумма" else f for f in LEDGER_FIELDS]
+    tab.put(f"A{LEDGER_HEAD}:{lcol(LEDGER_FIELDS[-1])}{LEDGER_HEAD}", [names], "header")
+    for f, fmt in (("Дата", FMT_DATE), ("Сумма", FMT_MONEY), ("Исходная сумма", FMT_MONEY),
+                   ("Курс", FMT_RATE)):
+        tab.numbers.append((f"{lcol(f)}{LEDGER_FIRST}:{lcol(f)}", fmt))
+    tab.dropdowns += [
+        (f"{lcol('Тип')}{LEDGER_FIRST}:{lcol('Тип')}", KINDS),
+        (f"{lcol('Категория')}{LEDGER_FIRST}:{lcol('Категория')}",
+         f"={q(CATEGORIES)}!${ALL_CATS_COL}${CAT_FIRST}:${ALL_CATS_COL}"),
+        (f"{lcol('Счет')}{LEDGER_FIRST}:{lcol('Счет')}",
+         f"={q(SETTINGS)}!$A${ACCOUNT_FIRST}:$A${ACCOUNT_FIRST + ACCOUNT_ROWS - 1}"),
+        (f"{lcol('Откуда')}{LEDGER_FIRST}:{lcol('Откуда')}", SOURCES_OF_RECORD),
+    ]
+    tab.widths = {"A": 100, "B": 120, "C": 170, "D": 120, "E": 260, "F": 150, "J": 150}
+    return tab
+
+
+def build_categories() -> Tab:
+    """Category lists and monthly plan per kind, plus the combined dropdown list."""
+    tab = Tab(CATEGORIES, rows=CAT_FIRST + len(KINDS) * CAT_ROWS, cols=16,
+              frozen=CAT_HEAD)
+    head(tab, CATEGORIES)
+    tab.put("A3", [["Свои категории и план на месяц. Переименуй, удали или допиши, "
+                    "месяцы и год подхватят сами."]], "legend")
+    cats = []
+    for kind in KINDS:
+        name_c, plan_c = CAT_COLS[kind]
+        tab.put(f"{name_c}{CAT_HEAD}:{plan_c}{CAT_HEAD}", [[kind, "План в месяц"]], "header")
+        rows = [[c, ""] for c in DEFAULT_CATEGORIES[kind]]
+        tab.put(f"{name_c}{CAT_FIRST}:{plan_c}{CAT_FIRST + len(rows) - 1}", rows)
+        tab.numbers.append((f"{plan_c}{CAT_FIRST}:{plan_c}{CAT_LAST}", FMT_MONEY))
+        tab.widths[name_c] = 190
+        tab.widths[shift(plan_c, 1)] = 20
+        cats.append(f"{name_c}{CAT_FIRST}:{name_c}{CAT_LAST}")
+    stack = ";".join(cats)
+    tab.put(f"{ALL_CATS_COL}{CAT_HEAD}", [["Все категории"]], "header")
+    tab.put(f"{ALL_CATS_COL}{CAT_FIRST}",
+            [[f'=SORT(UNIQUE(FILTER({{{stack}}},{{{stack}}}<>"")))']])
+    tab.styles.append((f"{ALL_CATS_COL}{CAT_FIRST}:{ALL_CATS_COL}", "auto"))
+    tab.widths[ALL_CATS_COL] = 190
+    return tab
+
+
+def build_balances(currency: str) -> Tab:
+    """Account balances log with the latest value per account on top."""
+    top_first = 5
+    top_last = top_first + ACCOUNT_ROWS - 1
+    total_row = top_last + 1
+    data_head = total_row + 3
+    first = data_head + 1
+    tab = Tab(BALANCES, rows=1000, cols=7)
+    head(tab, BALANCES)
+    tab.put("A3", [["Остатки по счетам: агент дописывает строку по скриншоту или выписке. "
+                    "Сверху — последний остаток по каждому счету."]], "legend")
+    tab.put("A4:D4", [["Счет", f"Последний остаток, {currency}", "Дата", "Доля"]], "header")
+    keys, auto = [], []
+    for i in range(ACCOUNT_ROWS):
+        r = top_first + i
+        src = f"{q(SETTINGS)}!A{ACCOUNT_FIRST + i}"
+        keys.append([f'=IF({src}="","",{src})'])
+
+        def look(c: str, r: int = r) -> str:
+            latest = f"MAXIFS($A${first}:$A,$B${first}:$B,$A{r})"
+            # Latest snapshot by date, not the last row; LOOKUP(2,1/cond) needs
+            # ARRAYFORMULA in Sheets, otherwise the condition is not an array.
+            return (f'=ARRAYFORMULA(IF($A{r}="","",IFERROR(LOOKUP(2,1/(($B${first}:$B=$A{r})*'
+                    f'($A${first}:$A={latest})),${c}${first}:${c}),"")))')
+
+        auto.append([look("F"), look("A"),
+                     f'=IF(OR($A{r}="",N(B{r})=0,$B${total_row}=0),"",B{r}/$B${total_row})'])
+    tab.put(f"A{top_first}:A{top_last}", keys, "auto")
+    tab.put(f"B{top_first}:D{top_last}", auto, "auto")
+    tab.put(f"A{total_row}:B{total_row}", [["Итого", f"=SUM(B{top_first}:B{top_last})"]],
+            "total")
+    tab.put(f"A{data_head}:G{data_head}", [["Дата", "Счет", "Остаток", "Валюта", "Курс",
+                                            f"В {currency}", "Откуда"]], "header")
+    tab.numbers += [(f"B{top_first}:B{total_row}", FMT_MONEY),
+                    (f"C{top_first}:C{top_last}", FMT_DATE),
+                    (f"D{top_first}:D{top_last}", FMT_PCT),
+                    (f"A{first}:A", FMT_DATE), (f"C{first}:C", FMT_MONEY),
+                    (f"E{first}:E", FMT_RATE), (f"F{first}:F", FMT_MONEY)]
+    tab.dropdowns += [(f"B{first}:B", f"={q(SETTINGS)}!$A${ACCOUNT_FIRST}:"
+                                      f"$A${ACCOUNT_FIRST + ACCOUNT_ROWS - 1}"),
+                      (f"G{first}:G", SOURCES_OF_RECORD)]
+    tab.widths = {"A": 170, "B": 170}
+    return tab
+
+
+def build_subscriptions(currency: str) -> Tab:
+    """Recurring charges with monthly / yearly totals."""
+    first = 12
+    tab = Tab(SUBS, rows=300, cols=11)
+    head(tab, SUBS)
+    amount, cyc, st = f"$D${first}:$D", f"$E${first}:$E", f"$J${first}:$J"
+    tab.put("A4:A7", [["Активных"], [f"В месяц, {currency}"], [f"В год, {currency}"],
+                      ["Ближайшее списание"]])
+    tab.put("B4:B7", [
+        [f'=COUNTIF({st},"активна")'],
+        [f'=SUMIFS({amount},{cyc},"месяц",{st},"активна")'
+         f'+SUMIFS({amount},{cyc},"год",{st},"активна")/12'],
+        [f'=SUMIFS({amount},{cyc},"год",{st},"активна")'
+         f'+SUMIFS({amount},{cyc},"месяц",{st},"активна")*12'],
+        [f'=IFERROR(MIN(FILTER($F${first}:$F,{st}="активна")),"")'],
+    ], "auto")
+    tab.numbers += [("B5:B6", FMT_MONEY), ("B7", FMT_DATE)]
+    tab.put(f"A{first - 1}:K{first - 1}", [[
+        "Сервис", "Сумма", "Валюта", f"В {currency}", "Периодичность", "Следующее списание",
+        "Счет", "Начало", "Описание", "Статус", "Заметки"]], "header")
+    tab.numbers += [(f"B{first}:B", FMT_MONEY), (f"D{first}:D", FMT_MONEY),
+                    (f"F{first}:F", FMT_DATE), (f"H{first}:H", FMT_DATE)]
+    tab.dropdowns += [(f"E{first}:E", ["месяц", "год"]),
+                      (f"J{first}:J", ["активна", "отменена"])]
+    tab.widths = {"A": 170, "F": 150, "I": 200, "K": 200}
+    return tab
+
+
+def build_settings(currency: str) -> Tab:
+    """Main currency, starting balance and the list of accounts."""
+    last = ACCOUNT_FIRST + ACCOUNT_ROWS - 1
+    tab = Tab(SETTINGS, rows=last + 5, cols=4)
+    head(tab, SETTINGS)
+    tab.put("A4:A5", [["Основная валюта"], ["Стартовый баланс (до первой операции)"]])
+    tab.put("B4:B5", [[currency], [0]])
+    tab.numbers.append(("B5", FMT_MONEY))
+    tab.put(f"A{ACCOUNT_FIRST - 1}:D{ACCOUNT_FIRST - 1}",
+            [["Счет", "Валюта по умолчанию", "Тип", "Заметки"]], "header")
+    rows = [[n, currency, k, ""] for n, k in DEFAULT_ACCOUNTS]
+    tab.put(f"A{ACCOUNT_FIRST}:D{ACCOUNT_FIRST + len(rows) - 1}", rows)
+    tab.dropdowns.append((f"C{ACCOUNT_FIRST}:C{last}", ACCOUNT_TYPES))
+    tab.widths = {"A": 280, "B": 170, "D": 240}
+    return tab
+
+
+HOWTO_LINES = [
+    "Как устроена таблица",
+    "",
+    "«Операции» — единственное место, куда пишутся деньги. Одна строка — одна операция: "
+    "дата, тип, категория, сумма. Агент дописывает строки сам, из твоих сообщений и выписок.",
+    "Тип — одно из пяти: Поступления (все, что пришло), Платежи (обязательные и регулярные), "
+    "Расходы (повседневные траты), Долги (погашение кредитов и займов), "
+    "Накопления (отложено на цели).",
+    "",
+    "Листы месяцев считаются сами: стартовый баланс, план и факт по каждому типу, "
+    "полоски прогресса, графики и список операций месяца.",
+    f"«{YEAR}» — то же за год плюс таблица по месяцам. Год меняется в ячейке "
+    f"{YEAR_INPUT_COL}3.",
+    "",
+    "Что настроить один раз:",
+    "1. «Настройки» — основная валюта, стартовый баланс и свои счета.",
+    "2. «Категории» — свои категории для каждого типа и план на месяц.",
+    "3. План конкретного месяца можно поправить прямо на листе месяца, в колонке «План».",
+    "",
+    "Цвета: оранжевые ячейки считаются сами, их не трогай. Белые — для ввода.",
+    "«Балансы» — остатки по счетам, «Подписки» — регулярные списания.",
+]
+
+
+def build_howto() -> Tab:
+    """Short how-to tab."""
+    tab = Tab(HOWTO, rows=40, cols=2)
+    tab.put(f"A1:A{len(HOWTO_LINES)}", [[line] for line in HOWTO_LINES])
+    tab.styles += [("A1", "title"), ("A9", "section")]
+    tab.widths = {"A": 900}
+    return tab
+
+
+def build_layout(currency: str, year: int) -> list[Tab]:
+    """All tabs in display order."""
+    return ([build_howto(), build_year(year)] + [build_month(m) for m in range(1, 13)]
+            + [build_ledger(currency), build_categories(), build_balances(currency),
+               build_subscriptions(currency), build_settings(currency)])
+
+
+# --- Google Sheets requests ----------------------------------------------------------
+
+def col_index(letters: str) -> int:
+    """'A' -> 0, 'AA' -> 26."""
+    n = 0
+    for ch in letters:
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n - 1
+
+
+def split_cell(cell: str) -> tuple[str, int | None]:
+    """'B12' -> ('B', 12); 'B' -> ('B', None)."""
+    letters = "".join(ch for ch in cell if ch.isalpha())
+    digits = "".join(ch for ch in cell if ch.isdigit())
+    return letters, int(digits) if digits else None
+
+
+def grid_range(sheet_id: int, a1: str) -> dict[str, int]:
+    """'B5:K' / 'B5' / 'A4:D4' -> GridRange (end exclusive; open end = to sheet end)."""
+    start, _, end = a1.partition(":")
+    c1, r1 = split_cell(start)
+    c2, r2 = split_cell(end) if end else (c1, r1)
+    g = {"sheetId": sheet_id, "startColumnIndex": col_index(c1),
+         "endColumnIndex": col_index(c2) + 1}
+    if r1 is not None:
+        g["startRowIndex"] = r1 - 1
+    if r2 is not None:
+        g["endRowIndex"] = r2
+    return g
+
+
+def rgb(hex_color: str) -> dict[str, float]:
+    """'#RRGGBB' -> Sheets Color."""
+    h = hex_color.lstrip("#")
+    return {k: int(h[i:i + 2], 16) / 255 for k, i in (("red", 0), ("green", 2), ("blue", 4))}
+
+
+STYLES: dict[str, dict[str, Any]] = {
+    "title": {"textFormat": {"bold": True, "fontSize": 18}},
+    "legend": {"textFormat": {"italic": True, "fontSize": 9,
+                              "foregroundColor": rgb("#6B6B6B")}},
+    "header": {"backgroundColor": rgb(HEADER_COLOR),
+               "textFormat": {"bold": True, "foregroundColor": rgb("#FFFFFF")}},
+    "section": {"backgroundColor": rgb(SECTION_COLOR),
+                "textFormat": {"bold": True, "fontSize": 11}},
+    "total": {"backgroundColor": rgb(TOTAL_COLOR), "textFormat": {"bold": True}},
+    "auto": {"backgroundColor": rgb(AUTO_COLOR)},
+}
+
+
+def chart_request(c: Chart, sid: int) -> dict[str, Any]:
+    """addChart request for a column or pie chart."""
+    def src(a1: str) -> dict[str, Any]:
+        return {"sourceRange": {"sources": [grid_range(sid, a1)]}}
+
+    col, row = split_cell(c.anchor)
+    spec: dict[str, Any] = {"title": c.title, "fontName": FONT}
+    if c.kind == "pie":
+        spec["pieChart"] = {"legendPosition": "RIGHT_LEGEND", "pieHole": 0.45,
+                            "domain": src(c.domain), "series": src(c.series[0])}
+    else:
+        spec["basicChart"] = {
+            "chartType": "COLUMN", "legendPosition": "BOTTOM_LEGEND", "headerCount": 1,
+            "domains": [{"domain": src(c.domain)}],
+            "series": [{"series": src(s), "targetAxis": "LEFT_AXIS",
+                        "colorStyle": {"rgbColor": rgb(CHART_COLORS[i % len(CHART_COLORS)])}}
+                       for i, s in enumerate(c.series)]}
+    return {"addChart": {"chart": {"spec": spec, "position": {"overlayPosition": {
+        "anchorCell": {"sheetId": sid, "rowIndex": (row or 1) - 1,
+                       "columnIndex": col_index(col)},
+        "widthPixels": c.width, "heightPixels": c.height}}}}}
+
+
+def format_requests(tabs: list[Tab], ids: dict[str, int]) -> list[dict[str, Any]]:
+    """Font, styles, number formats, dropdowns, merges, widths and charts."""
+    reqs: list[dict[str, Any]] = []
+    for t in tabs:
+        sid = ids[t.title]
+        reqs.append({"repeatCell": {
+            "range": {"sheetId": sid},
+            "cell": {"userEnteredFormat": {"textFormat": {"fontFamily": FONT},
+                                           "verticalAlignment": "MIDDLE"}},
+            "fields": "userEnteredFormat.textFormat.fontFamily,"
+                      "userEnteredFormat.verticalAlignment"}})
+        for a1, style in t.styles:
+            fmt = STYLES[style]
+            fields = [f"userEnteredFormat.textFormat.{k}" for k in fmt.get("textFormat", {})]
+            if "backgroundColor" in fmt:
+                fields.append("userEnteredFormat.backgroundColor")
+            reqs.append({"repeatCell": {"range": grid_range(sid, a1),
+                                        "cell": {"userEnteredFormat": fmt},
+                                        "fields": ",".join(fields)}})
+        for a1, pattern in t.numbers:
+            kind = "DATE" if pattern == FMT_DATE else "PERCENT" if "%" in pattern else "NUMBER"
+            reqs.append({"repeatCell": {
+                "range": grid_range(sid, a1),
+                "cell": {"userEnteredFormat": {"numberFormat": {"type": kind,
+                                                                "pattern": pattern}}},
+                "fields": "userEnteredFormat.numberFormat"}})
+        for a1, source in t.dropdowns:
+            if isinstance(source, str):
+                cond = {"type": "ONE_OF_RANGE", "values": [{"userEnteredValue": source}]}
+            else:
+                cond = {"type": "ONE_OF_LIST",
+                        "values": [{"userEnteredValue": v} for v in source]}
+            reqs.append({"setDataValidation": {"range": grid_range(sid, a1), "rule": {
+                "condition": cond, "strict": False, "showCustomUi": True}}})
+        for a1 in t.merges:
+            reqs.append({"mergeCells": {"range": grid_range(sid, a1), "mergeType": "MERGE_ALL"}})
+        for col, px in t.widths.items():
+            i = col_index(col)
+            reqs.append({"updateDimensionProperties": {
+                "range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": i,
+                          "endIndex": i + 1},
+                "properties": {"pixelSize": px}, "fields": "pixelSize"}})
+        reqs += [chart_request(c, sid) for c in t.charts]
+    return reqs
+
+
+def value_data(tabs: list[Tab]) -> list[dict[str, Any]]:
+    """ValueRanges for values.batchUpdate."""
+    return [{"range": f"{q(t.title)}!{a1}", "values": rows}
+            for t in tabs for a1, rows in t.values.items()]
+
+
+# --- runtime ------------------------------------------------------------------------
+
+def ensure_gws_python() -> None:
+    """Re-exec under gws-cli's interpreter when the gws package is not importable."""
+    try:
+        import gws  # noqa: F401
+        return
+    except ImportError:
+        pass
+    exe = shutil.which("gws")
+    if not exe or os.environ.get("FINANCE_TABLE_REEXEC"):
+        sys.exit("gws-cli is not installed or its Python is not usable.")
+    first = Path(exe).read_text(errors="replace").splitlines()[0]
+    if not first.startswith("#!"):
+        sys.exit(f"cannot find gws-cli's Python in {exe}")
+    python = first[2:].strip().split()[0]
+    os.environ["FINANCE_TABLE_REEXEC"] = "1"
+    os.execv(python, [python, os.path.abspath(__file__), *sys.argv[1:]])
+
+
+def create(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the layout; unless --layout-only, create the spreadsheet in Google."""
+    tabs = build_layout(args.currency, args.year)
+    if args.layout_only:
+        ids = {t.title: i for i, t in enumerate(tabs)}
+        return {"tabs": [t.title for t in tabs], "value_ranges": len(value_data(tabs)),
+                "format_requests": len(format_requests(tabs, ids))}
+    ensure_gws_python()
+    from gws.services.sheets import SheetsService
+
+    kwargs = {"account": args.account} if args.account else {}
+    api = SheetsService(**kwargs).service.spreadsheets()
+    body = {
+        # Formulas are written in en_US syntax (comma separators); the user's locale
+        # is set at the end and Sheets then shows them with its own separators.
+        "properties": {"title": args.title, "locale": "en_US", "timeZone": args.timezone},
+        "sheets": [{"properties": {"title": t.title, "index": i, "gridProperties": {
+            "rowCount": t.rows, "columnCount": t.cols, "frozenRowCount": t.frozen}}}
+            for i, t in enumerate(tabs)],
+    }
+    made = api.create(body=body, fields="spreadsheetId,spreadsheetUrl,sheets.properties"
+                      ).execute()
+    sid = made["spreadsheetId"]
+    ids = {p["properties"]["title"]: p["properties"]["sheetId"] for p in made["sheets"]}
+    api.values().batchUpdate(spreadsheetId=sid, body={
+        "valueInputOption": "USER_ENTERED", "data": value_data(tabs)}).execute()
+    reqs = format_requests(tabs, ids)
+    if args.locale != "en_US":
+        reqs.append({"updateSpreadsheetProperties": {
+            "properties": {"locale": args.locale}, "fields": "locale"}})
+    api.batchUpdate(spreadsheetId=sid, body={"requests": reqs}).execute()
+    result = {"spreadsheet_id": sid, "url": made["spreadsheetUrl"],
+              "tabs": [t.title for t in tabs]}
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"spreadsheet_id": sid, "url": made["spreadsheetUrl"],
+                                "currency": args.currency}, ensure_ascii=False))
+    result["config"] = str(path)
+    return result
+
+
+# --- ledger operations ----------------------------------------------------------------
+
+def config_path() -> Path:
+    """Where create stores the spreadsheet id."""
+    env = os.environ.get("FINANCE_CONFIG")
+    if env:
+        return Path(env)
+    ws = os.environ.get("AGENT_WS")
+    return (Path(ws) / "core" if ws else Path.cwd()) / "finance.json"
+
+
+def spreadsheet_id(args: argparse.Namespace) -> str:
+    """The --id flag, else the id saved by create."""
+    if getattr(args, "id", None):
+        return args.id
+    path = config_path()
+    if not path.is_file():
+        sys.exit(f"no spreadsheet yet: run «finance-table create» or pass --id ({path})")
+    return json.loads(path.read_text())["spreadsheet_id"]
+
+
+def iso_date(value: Any) -> dt.date:
+    """Parse a strict YYYY-MM-DD string."""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(value)):
+        raise ValueError(f"date must be YYYY-MM-DD, got {value!r}")
+    try:
+        return dt.date.fromisoformat(str(value))
+    except ValueError:
+        raise ValueError(f"date must be YYYY-MM-DD, got {value!r}") from None
+
+
+def validate_row(row: Any, categories: dict[str, set[str]] | None = None) -> list[Any]:
+    """Check one ledger entry and return it as a sheet row in column order.
+
+    The date becomes a Sheets date serial so the row can be written RAW (text is
+    never parsed as a number or a formula). With categories, Категория must be
+    one of the names listed for the row's Тип.
+
+    Raises:
+        ValueError: on unknown fields, a missing required field, a wrong kind,
+            source or date, or a non-numeric amount.
+    """
+    if not isinstance(row, dict):
+        raise ValueError("each row must be a JSON object")
+    unknown = set(row) - set(LEDGER_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown fields: {', '.join(sorted(unknown))}")
+    missing = [f for f in REQUIRED_FIELDS if row.get(f) in (None, "")]
+    if missing:
+        raise ValueError(f"missing: {', '.join(missing)}")
+    if row["Тип"] not in KINDS:
+        raise ValueError(f"Тип must be one of {KINDS}, got {row['Тип']!r}")
+    if row["Откуда"] not in SOURCES_OF_RECORD:
+        raise ValueError(f"Откуда must be one of {SOURCES_OF_RECORD}")
+    day = iso_date(row["Дата"])
+    if any(ch in str(row["Категория"]) for ch in "*?~"):
+        raise ValueError("Категория must not contain * ? ~ (SUMIFS wildcards)")
+    if categories is not None and row["Категория"] not in categories.get(row["Тип"], set()):
+        raise ValueError(f"Категория {row['Категория']!r} is not listed for {row['Тип']} "
+                         f"on «{CATEGORIES}»: add it there first (with the user's consent)")
+    for name in NUMBER_FIELDS:
+        value = row.get(name)
+        if value in (None, ""):
+            continue
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value)):
+            raise ValueError(f"{name} must be a finite JSON number, got {value!r}")
+    if row["Сумма"] <= 0:
+        raise ValueError("Сумма must be positive; Тип carries the direction")
+    fx = [row.get(f) not in (None, "") for f in ("Исходная сумма", "Валюта", "Курс")]
+    if any(fx) and not all(fx):
+        raise ValueError("Исходная сумма, Валюта and Курс go together: all or none")
+    if all(fx):
+        orig, rate = row["Исходная сумма"], row["Курс"]
+        if orig <= 0 or rate <= 0:
+            raise ValueError("Исходная сумма and Курс must be positive")
+        if abs(orig / rate - row["Сумма"]) > RATE_TOLERANCE * row["Сумма"]:
+            raise ValueError("Сумма must equal Исходная сумма / Курс "
+                             "(Курс = units of Валюта per 1 main-currency unit)")
+    out = [row.get(f) if row.get(f) is not None else "" for f in LEDGER_FIELDS]
+    out[0] = (day - SHEETS_EPOCH).days
+    return out
+
+
+def from_serial(value: Any) -> str:
+    """Sheets date serial (or text) to YYYY-MM-DD."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (SHEETS_EPOCH + dt.timedelta(days=int(value))).isoformat()
+    return str(value)
+
+
+def to_records(values: list[list[Any]]) -> list[dict[str, Any]]:
+    """Raw ledger rows (from LEDGER_FIRST) to dicts with their sheet row number."""
+    out = []
+    for i, raw in enumerate(values):
+        if not any(c not in ("", None) for c in raw):
+            continue
+        rec: dict[str, Any] = {"row": LEDGER_FIRST + i}
+        for name, cell in zip(LEDGER_FIELDS, raw):
+            rec[name] = from_serial(cell) if name == "Дата" else cell
+        out.append(rec)
+    return out
+
+
+def in_period(rec: dict[str, Any], start: dt.date | None, end: dt.date | None) -> bool:
+    """True when the record's date is inside [start, end]; bad dates never match."""
+    try:
+        day = iso_date(rec.get("Дата"))
+    except ValueError:
+        return False
+    return (start is None or day >= start) and (end is None or day <= end)
+
+
+def match_rows(records: list[dict[str, Any]], day: dt.date, amount: float, account: str,
+               days: int = MATCH_DAYS, direction: str | None = None
+               ) -> list[dict[str, Any]]:
+    """Entries that are likely the same operation as a statement line.
+
+    Only unconfirmed entries (one entry confirms at most one statement line). Same
+    account, the amount within MATCH_TOLERANCE of Сумма or Исходная сумма (sign
+    ignored), date within ±days,
+    and the same direction: «in» matches only Поступления, «out» everything else
+    (so a refund never matches the purchase it reverses).
+    """
+    found = []
+    amount = abs(amount)
+    for rec in records:
+        if rec.get("Откуда") not in UNCONFIRMED_SOURCES:
+            continue  # already imported from or confirmed by a statement
+        if direction == "in" and rec.get("Тип") != INCOME:
+            continue
+        if direction == "out" and rec.get("Тип") == INCOME:
+            continue
+        if str(rec.get("Счет", "")).strip().casefold() != account.strip().casefold():
+            continue
+        if not in_period(rec, day - dt.timedelta(days=days), day + dt.timedelta(days=days)):
+            continue
+        sums = [rec.get("Сумма"), rec.get("Исходная сумма")]
+        if any(isinstance(v, (int, float))
+               and abs(v - amount) <= max(AMOUNT_TOLERANCE, MATCH_TOLERANCE * v)
+               for v in sums):
+            found.append(rec)
+    return found
+
+
+def ledger_api(args: argparse.Namespace) -> Any:
+    """Spreadsheets resource of the logged-in gws account."""
+    ensure_gws_python()
+    from gws.services.sheets import SheetsService
+
+    kwargs = {"account": args.account} if getattr(args, "account", None) else {}
+    return SheetsService(**kwargs).service.spreadsheets()
+
+
+def read_ledger(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """All ledger entries."""
+    res = ledger_api(args).values().get(
+        spreadsheetId=spreadsheet_id(args), range=f"'{LEDGER}'!A{LEDGER_FIRST}:K",
+        valueRenderOption="UNFORMATTED_VALUE", dateTimeRenderOption="SERIAL_NUMBER",
+    ).execute()
+    return to_records(res.get("values", []))
+
+
+def read_categories(api: Any, sid: str) -> dict[str, set[str]]:
+    """Category names per kind, as listed on the categories tab."""
+    ranges = [f"{q(CATEGORIES)}!{CAT_COLS[k][0]}{CAT_FIRST}:{CAT_COLS[k][0]}{CAT_LAST}"
+              for k in KINDS]
+    res = api.values().batchGet(spreadsheetId=sid, ranges=ranges).execute()
+    return {k: {str(r[0]).strip() for r in vr.get("values", []) if r and str(r[0]).strip()}
+            for k, vr in zip(KINDS, res.get("valueRanges", []))}
+
+
+def append(args: argparse.Namespace) -> dict[str, Any]:
+    """Validate every row from stdin, then append them in one call (all or nothing)."""
+    data = json.loads(sys.stdin.read())
+    if isinstance(data, dict):
+        data = [data]
+    api, sid = ledger_api(args), spreadsheet_id(args)
+    cats = read_categories(api, sid)
+    rows = []
+    for i, row in enumerate(data, 1):
+        try:
+            rows.append(validate_row(row, cats))
+        except (ValueError, TypeError) as exc:
+            sys.exit(f"row {i}: {exc}")
+    # Write below the last filled row, never into a blank gap (values.append would
+    # pick the gap and then clobber the rows under it). RAW: text stays text (no
+    # formulas, no "0012" -> 12); the date is already a serial in a date column.
+    first = max([r["row"] for r in read_ledger(args)], default=LEDGER_FIRST - 1) + 1
+    last = first + len(rows) - 1
+    ensure_rows(api, sid, last)
+    res = api.values().update(
+        spreadsheetId=sid, range=f"{q(LEDGER)}!A{first}:{LEDGER_LAST_COL}{last}",
+        valueInputOption="RAW", body={"values": rows}).execute()
+    return {"appended": len(rows), "range": res.get("updatedRange")}
+
+
+def ensure_rows(api: Any, sid: str, needed: int) -> None:
+    """Grow the ledger tab when the next rows fall past its grid."""
+    meta = api.get(spreadsheetId=sid,
+                   fields="sheets.properties(sheetId,title,gridProperties.rowCount)").execute()
+    for sheet in meta.get("sheets", []):
+        props = sheet["properties"]
+        have = props["gridProperties"]["rowCount"]
+        if props["title"] == LEDGER and have < needed:
+            grow = {"appendDimension": {"sheetId": props["sheetId"], "dimension": "ROWS",
+                                        "length": needed - have + LEDGER_GROW}}
+            api.batchUpdate(spreadsheetId=sid, body={"requests": [grow]}).execute()
+
+
+def mark(args: argparse.Namespace) -> dict[str, Any]:
+    """Change only the Откуда cell of one entry (statement confirmed a chat entry)."""
+    if args.row < LEDGER_FIRST:
+        sys.exit(f"row must be {LEDGER_FIRST} or below")
+    if args.source not in SOURCES_OF_RECORD:
+        sys.exit(f"source must be one of {SOURCES_OF_RECORD}")
+    col = chr(ord("A") + LEDGER_FIELDS.index("Откуда"))
+    api, sid = ledger_api(args), spreadsheet_id(args)
+    current = api.values().get(spreadsheetId=sid, range=f"'{LEDGER}'!A{args.row}:D{args.row}"
+                               ).execute().get("values", [[]])[0]
+    if not any(current):
+        sys.exit(f"row {args.row} is empty: nothing to mark")
+    api.values().update(
+        spreadsheetId=sid, range=f"'{LEDGER}'!{col}{args.row}",
+        valueInputOption="RAW", body={"values": [[args.source]]}).execute()
+    return {"row": args.row, "Откуда": args.source}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point."""
+    p = argparse.ArgumentParser(prog="finance-table")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("create", help="create the finance spreadsheet")
+    c.add_argument("--title", default="Финансы")
+    c.add_argument("--currency", default="RUB", help="main currency, ISO code")
+    c.add_argument("--year", type=int, default=dt.date.today().year)
+    c.add_argument("--locale", default="ru_RU")
+    c.add_argument("--timezone", default="Europe/Moscow")
+    c.add_argument("--account", default=None, help="gws account name (default account)")
+    c.add_argument("--layout-only", action="store_true",
+                   help="build the layout offline and print its size; no Google calls")
+    a = sub.add_parser("append", help="append ledger rows: JSON list on stdin")
+    r = sub.add_parser("rows", help="ledger entries as JSON, optionally for a period")
+    r.add_argument("--from", dest="start", default=None)
+    r.add_argument("--to", dest="end", default=None)
+    m = sub.add_parser("match", help="entries a statement line may duplicate")
+    m.add_argument("--date", required=True)
+    m.add_argument("--amount", type=float, required=True)
+    m.add_argument("--ledger-account", dest="ledger_account", required=True,
+                   help="value of the Счет column")
+    m.add_argument("--days", type=int, default=MATCH_DAYS)
+    m.add_argument("--direction", choices=["in", "out"], required=True,
+                   help="in = money came to the account, out = it left")
+    k = sub.add_parser("mark", help="set Откуда of one entry")
+    k.add_argument("--row", type=int, required=True)
+    k.add_argument("--source", required=True)
+    for cmd in (a, r, m, k):
+        cmd.add_argument("--id", default=None, help="spreadsheet id (default: saved)")
+        cmd.add_argument("--account", default=None, help="gws account name")
+    args = p.parse_args(argv)
+    if not getattr(args, "layout_only", False):
+        # Re-exec before anything reads stdin: the new process gets a fresh stdin.
+        ensure_gws_python()
+    try:
+        if args.cmd == "create":
+            args.currency = args.currency.upper()
+            out: Any = create(args)
+        elif args.cmd == "append":
+            out = append(args)
+        elif args.cmd == "rows":
+            start = iso_date(args.start) if args.start else None
+            end = iso_date(args.end) if args.end else None
+            out = read_ledger(args)
+            if start or end:
+                out = [x for x in out if in_period(x, start, end)]
+        elif args.cmd == "match":
+            out = match_rows(read_ledger(args), iso_date(args.date), args.amount,
+                             args.ledger_account, args.days, args.direction)
+        else:
+            out = mark(args)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
