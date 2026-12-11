@@ -170,4 +170,18 @@ out="$(echo '{}' | bash "$C/bin/codex-hook.sh" Stop)"
   || bad "Stop prints {} with no hooks installed"
 unset BUN_BIN
 
+# ratewatch on Codex: idle, never reaches the key-pressing loop
+RW="$WORK/rw"
+mkdir -p "$RW/bin"
+printf '#!/bin/sh\necho "sleep $*" >> "%s/calls"\n' "$RW" > "$RW/bin/sleep"
+printf '#!/bin/sh\necho "tmux $*" >> "%s/calls"\n' "$RW" > "$RW/bin/tmux"
+chmod +x "$RW/bin/sleep" "$RW/bin/tmux"
+PATH="$RW/bin:$PATH" AGENT_RUNTIME=codex RATEWATCH_LOG="$RW/log" \
+  timeout 5 bash "$KIT/server/bin/ratewatch.sh" >/dev/null 2>&1 || true
+grep -qx 'sleep infinity' "$RW/calls" && ! grep -q '^tmux' "$RW/calls" \
+  && ok "ratewatch idles on codex, no tmux keys" \
+  || bad "ratewatch idles on codex, no tmux keys"
+grep -q 'codex runtime: watchdog idle' "$RW/log" \
+  && ok "ratewatch logs why it idles" || bad "ratewatch logs why it idles"
+
 exit "$fail"

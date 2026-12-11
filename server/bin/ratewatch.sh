@@ -413,6 +413,14 @@ if [ "${RATEWATCH_TEST_ONLY:-}" = "1" ]; then
   return 0 2>/dev/null || exit 0
 fi
 
+# The detectors read the Claude Code TUI. On the Codex runtime they would guess at a
+# different screen and could press keys in the wrong place, so the watchdog stays up
+# (systemd sees it alive, no restart loop) but never touches the pane.
+if [ "${AGENT_RUNTIME:-claude}" = "codex" ]; then
+  log "codex runtime: watchdog idle, no key actions"
+  exec sleep infinity
+fi
+
 log "started; watching $SESSION every ${POLL_INTERVAL}s (rate-limit menu + stuck composer)"
 
 # Safety budget: never press Enter more than MAX_PRESSES_PER_HOUR times. A
