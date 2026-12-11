@@ -225,6 +225,37 @@ else
   tail -20 "$WORK/install-port.log"
 fi
 kill "$BUSY_PID" 2>/dev/null || true
+# Runtime choice: claude by default, codex installs the pinned CLI and skips the Claude login.
+check "default install records RUNTIME=claude" \
+  grep -qx 'RUNTIME="claude"' "$FAKE_HOME/agents/testbot/.claude/agent.conf"
+CODEX_HOME_T="$WORK/codexhome"
+mkdir -p "$CODEX_HOME_T"
+: > "$FAKE_TOOLS_LOG"
+if HOME="$CODEX_HOME_T" TG_AGENT_NONINTERACTIVE=1 TG_AGENT_TEST_SKIP_GETME=1 \
+   TG_AGENT_TEST_SKIP_BUN=1 TG_AGENT_BOT_TOKEN="$DUMMY_TOKEN" AGENT_NAME=codexbot \
+   OWNER_CHAT_ID="$OWNER" OPERATOR_NAME="Test Owner" TIMEZONE=UTC WEBHOOK_PORT=18099 \
+   BASE_DIR="$CODEX_HOME_T/agents" AGENT_RUNTIME=codex CODEX_MODEL=gpt-test \
+   bash "$KIT/install-server.sh" --no-systemd --no-cron --no-live-test \
+   > "$WORK/install-codex.log" 2>&1; then
+  CONF="$CODEX_HOME_T/agents/codexbot/.claude/agent.conf"
+  check "codex install records RUNTIME, CODEX_MODEL and the pinned CODEX_BIN" bash -c "
+    grep -qx 'RUNTIME=\"codex\"' '$CONF' && grep -qx 'CODEX_MODEL=\"gpt-test\"' '$CONF' \
+    && grep -qx 'CODEX_BIN=\"$CODEX_HOME_T/.local/share/tg-agent/codex-0.166.0/node_modules/.bin/codex\"' '$CONF'"
+  check "codex install pulls the pinned Codex CLI with npm" \
+    grep -q 'npm install --silent --prefix .*codex-0.166.0 @openai/codex@0.166.0' "$FAKE_TOOLS_LOG"
+  check "codex install skips the Claude login and points at codex login" bash -c "
+    ! grep -q 'Claude Code needs a login' '$WORK/install-codex.log' \
+    && grep -q 'login --device-auth' '$WORK/install-codex.log'"
+else
+  bad "installer with AGENT_RUNTIME=codex exits 0 (log below)"
+  tail -20 "$WORK/install-codex.log"
+fi
+check "installer rejects an unknown runtime" bash -c "
+  HOME='$WORK/badrt' TG_AGENT_NONINTERACTIVE=1 TG_AGENT_TEST_SKIP_GETME=1 \
+    TG_AGENT_BOT_TOKEN='$DUMMY_TOKEN' AGENT_NAME=badrt OWNER_CHAT_ID='$OWNER' \
+    AGENT_RUNTIME=gemini WEBHOOK_PORT=18101 BASE_DIR='$WORK/badrt/agents' \
+    bash '$KIT/install-server.sh' --no-systemd --no-cron --no-live-test 2>&1 \
+    | grep -q 'AGENT_RUNTIME must be claude or codex'"
 # Interactive: a typo in an answer or the token is asked again, not a restart.
 TYPO_HOME="$WORK/typohome"
 mkdir -p "$TYPO_HOME"

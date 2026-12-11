@@ -25,6 +25,7 @@ readonly LIVE_TEST_TIMEOUT_S=240
 readonly PORT_WAIT_S=90
 readonly NODE_MAJOR_MIN=24  # agent-browser engines
 readonly DEFAULT_WEBHOOK_PORT=8089
+readonly CODEX_VERSION=0.166.0  # hooks + codex queue verified on this release
 readonly MAX_PORT=65535
 
 DO_SYSTEMD=1
@@ -117,6 +118,10 @@ ask LANGUAGE "Language the agent speaks to you" "English" valid_plain
 ask VOICE_LANG "Voice transcription language code" "en" valid_plain
 # Not asked: defaults fit every first install; env vars override them.
 AGENT_MODEL="${AGENT_MODEL:-opus}"
+# Harness: claude (default) or codex. Codex is pinned: hooks and queue were verified on it.
+AGENT_RUNTIME="${AGENT_RUNTIME:-claude}"
+case "$AGENT_RUNTIME" in claude|codex) ;; *) die "AGENT_RUNTIME must be claude or codex" ;; esac
+CODEX_MODEL="${CODEX_MODEL:-}"
 PRIMARY_MODEL="${PRIMARY_MODEL:-Claude Opus}"
 BASE_DIR="${BASE_DIR:-$HOME/agents}"
 if [ -z "${WEBHOOK_PORT:-}" ]; then
@@ -131,7 +136,7 @@ if ss -ltnH "sport = :$WEBHOOK_PORT" | grep -q .; then
   die "port $WEBHOOK_PORT is already in use"
 fi
 for v in AGENT_ROLE ROLE_DESCRIPTION CHARACTER OPERATOR_NAME OPERATOR_ADDRESS LANGUAGE \
-         VOICE_LANG AGENT_MODEL PRIMARY_MODEL BASE_DIR; do
+         VOICE_LANG AGENT_MODEL PRIMARY_MODEL BASE_DIR AGENT_RUNTIME CODEX_MODEL; do
   check_plain "$v" "${!v}"
 done
 
@@ -181,6 +186,17 @@ SECRETS_DIR="$HOME/.config/tg-agent/$AGENT_NAME"
 CLAUDE_CONFIG_DIR="$HOME/.claude-agent-$AGENT_NAME"
 CLAUDE_BIN="$(command -v claude)"
 BUN_BIN="$(command -v bun)"
+CODEX_BIN="${CODEX_BIN:-}"
+if [ "$AGENT_RUNTIME" = codex ] && [ -z "$CODEX_BIN" ]; then
+  CODEX_PREFIX="$HOME/.local/share/tg-agent/codex-$CODEX_VERSION"
+  CODEX_BIN="$CODEX_PREFIX/node_modules/.bin/codex"
+  if [ ! -x "$CODEX_BIN" ]; then
+    say "installing Codex CLI $CODEX_VERSION"
+    npm install --silent --prefix "$CODEX_PREFIX" "@openai/codex@$CODEX_VERSION" \
+      || die "Codex CLI install failed"
+  fi
+fi
+check_plain CODEX_BIN "$CODEX_BIN"
 PLUGIN_DIR="$AGENT_WS/dashi-plugin/plugin"
 RUN_USER="$(id -un)"
 RUN_GROUP="$(id -gn)"
@@ -282,7 +298,7 @@ if grep -q '^GROQ_API_KEY=' "$KEYS_FILE" 2>/dev/null; then VOICE_PROVIDER="groq"
 export AGENT_NAME AGENT_ROLE ROLE_DESCRIPTION CHARACTER OPERATOR_NAME OPERATOR_ADDRESS \
   TIMEZONE LANGUAGE PRIMARY_MODEL OWNER_CHAT_ID AGENT_HOME AGENT_WS SECRETS_DIR \
   CLAUDE_CONFIG_DIR CLAUDE_BIN BUN_BIN AGENT_MODEL WEBHOOK_PORT BOT_ID RUN_USER RUN_GROUP USER_HOME \
-  VOICE_PROVIDER
+  VOICE_PROVIDER AGENT_RUNTIME CODEX_BIN CODEX_MODEL
 export LANGUAGE_CODE="$VOICE_LANG"
 
 # render SRC DST: fill {{KEY}} from the environment; unknown placeholders fail.
@@ -452,11 +468,29 @@ if [ "$NONINTERACTIVE" != "1" ]; then
   fi
 fi
 
+# Codex login: a ChatGPT subscription through the device code flow, kept in the agent's own
+# CODEX_HOME (never ~/.codex, other agents have their own).
+CODEX_HOME_DIR="$AGENT_WS/codex-home"
+if [ "$AGENT_RUNTIME" = codex ] && [ ! -f "$CODEX_HOME_DIR/auth.json" ]; then
+  mkdir -p "$CODEX_HOME_DIR" && chmod 700 "$CODEX_HOME_DIR"
+  echo
+  echo "Codex needs a login for this agent (ChatGPT account, device code)."
+  if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ]; then
+    CODEX_HOME="$CODEX_HOME_DIR" "$CODEX_BIN" login --device-auth \
+      || say "WARN: Codex login not finished"
+  fi
+  if [ ! -f "$CODEX_HOME_DIR/auth.json" ]; then
+    echo "Log in later with:"
+    echo "    CODEX_HOME=\"$CODEX_HOME_DIR\" $CODEX_BIN login --device-auth"
+    say "WARN: no Codex login yet; the agent will not answer until you log in"
+  fi
+fi
+
 # Claude login. Preferred: a 'claude setup-token' token (lives about a year). /login works
 # too but lives about a month and then every message fails with "Please run /login";
 # auth-monitor alerts the owner in both cases.
 SET_TOKEN="$AGENT_WS/bin/set-claude-token.sh"
-if [ -z "$OAUTH" ] && [ ! -f "$SECRETS_DIR/claude-auth.conf" ]; then
+if [ "$AGENT_RUNTIME" = claude ] && [ -z "$OAUTH" ] && [ ! -f "$SECRETS_DIR/claude-auth.conf" ]; then
   echo
   echo "Claude Code needs a login for this agent. Recommended: a long-lived token."
   echo "On any computer with Claude Code run:  claude setup-token"
@@ -472,7 +506,7 @@ if [ -z "$OAUTH" ] && [ ! -f "$SECRETS_DIR/claude-auth.conf" ]; then
     done
   fi
 fi
-if [ -z "$OAUTH" ] && [ ! -f "$SECRETS_DIR/claude-auth.conf" ] \
+if [ "$AGENT_RUNTIME" = claude ] && [ -z "$OAUTH" ] && [ ! -f "$SECRETS_DIR/claude-auth.conf" ] \
    && [ ! -f "$CLAUDE_CONFIG_DIR/.credentials.json" ]; then
   echo
   echo "Fallback: log in with /login. In another terminal run:"
@@ -542,7 +576,10 @@ if [ "$DO_LIVE_TEST" = "1" ] && [ "$DO_SYSTEMD" = "1" ]; then
   SESSION="$AGENT_NAME-agent"
   sleep 10
   tmux send-keys -t "$SESSION" C-u
-  tmux send-keys -t "$SESSION" -l -- "Installation self-test: send the owner one short line via mcp__dashi-channel__reply to chat_id $OWNER_CHAT_ID saying that you are online and ready."
+  REPLY_TOOL="mcp__dashi-channel__reply"
+  [ "$AGENT_RUNTIME" = codex ] && REPLY_TOOL="the reply tool of the dashi-channel MCP server"
+  tmux send-keys -t "$SESSION" -l -- "Installation self-test: send the owner one short line \
+via $REPLY_TOOL to chat_id $OWNER_CHAT_ID saying that you are online and ready."
   sleep 0.5
   tmux send-keys -t "$SESSION" Enter
   say "live test: waiting up to ${LIVE_TEST_TIMEOUT_S}s for the reply"
