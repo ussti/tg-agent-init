@@ -1,0 +1,227 @@
+Subject: [PATCH] индикатор контекста читает журнал Codex
+
+На Codex закрепленный индикатор показывал прочерк: счетчик понимал
+только транскрипт Claude. Теперь computeContextUsage распознает журнал
+Codex и берет последнее событие token_count: занято last_token_usage.
+total_tokens, окно model_context_window, модель из turn_context.
+Окно от среды важнее таблицы моделей, явная настройка оператора
+по-прежнему главнее. Путь Claude не изменился.
+
+diff -ruN -x node_modules -x bun.lock -x bun.lockb -x __pycache__ base/plugin/src/status/context-hud.ts work/plugin/src/status/context-hud.ts
+--- base/plugin/src/status/context-hud.ts	2026-12-10 23:04:28.626841878 +0000
++++ work/plugin/src/status/context-hud.ts	2026-12-11 05:28:54.414644192 +0000
+@@ -793,11 +793,16 @@
+       ? transcriptModel
+       : undefined)
+       ?? (hookModel !== undefined && hookModel.length > 0 ? hookModel : undefined)
+-    const windowTokens = resolveContextWindowForModel(model, {
+-      override: this.windowOverride,
+-      fallback: this.windowTokens,
+-      launchModel: this.launchModel,
+-    })
++    // A harness-reported window (Codex rollout, patch 0018) beats the model
++    // table; the operator override still wins over both.
++    const harnessWindow = usage?.windowTokens
++    const windowTokens = this.windowOverride === undefined && harnessWindow !== undefined
++      ? harnessWindow
++      : resolveContextWindowForModel(model, {
++        override: this.windowOverride,
++        fallback: this.windowTokens,
++        launchModel: this.launchModel,
++      })
+     // M3: the reconciled (pane-verified) view wins over the event-only snapshot.
+     const rv = this.reconciled.get(chatId)
+     const permissionMode =
+diff -ruN -x node_modules -x bun.lock -x bun.lockb -x __pycache__ base/plugin/src/status/context-usage.ts work/plugin/src/status/context-usage.ts
+--- base/plugin/src/status/context-usage.ts	2026-12-10 23:04:28.626841878 +0000
++++ work/plugin/src/status/context-usage.ts	2026-12-11 05:28:54.412644110 +0000
+@@ -45,6 +45,10 @@
+   // context window (Fable = 1M). Only the SAME line the usage came from is
+   // consulted; we never scan other lines for a model.
+   model?: string
++  // Codex rollout only (patch 0018): the window the harness itself reports
++  // (`token_count.info.model_context_window`). Authoritative for Codex models,
++  // which the Claude model table does not know.
++  windowTokens?: number
+ }
+ 
+ // Coerce an unknown usage field to a non-negative finite integer, or null if
+@@ -87,6 +91,7 @@
+   lines: string[],
+   windowTokens: number,
+ ): ContextUsage | null {
++  if (isCodexRollout(lines)) return computeCodexUsage(lines, windowTokens)
+   for (let i = lines.length - 1; i >= 0; i--) {
+     const line = lines[i]
+     if (line === undefined || line.length === 0) continue
+@@ -145,6 +150,69 @@
+   return null
+ }
+ 
++// ─── Codex rollout (patch 0018) ──────────────────────────────────────
++// A Codex session log (`codex-home/sessions/.../rollout-*.jsonl`) is one
++// `{timestamp, type, payload}` object per line. After every model call Codex
++// writes `event_msg` / `token_count` with `info.last_token_usage` (that call's
++// usage, cached input included in input_tokens) and `info.model_context_window`.
++// The model id lives on the latest `turn_context` line. Codex's own status bar
++// counts last_token_usage.total_tokens as the context in use; we do the same.
++
++type Rec = Record<string, unknown>
++
++function asRec(v: unknown): Rec | null {
++  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Rec) : null
++}
++
++function parseRec(line: string): Rec | null {
++  try {
++    return asRec(JSON.parse(line))
++  } catch {
++    return null
++  }
++}
++
++/** True when the first parseable line has the rollout shape {type, payload}. */
++function isCodexRollout(lines: string[]): boolean {
++  for (const line of lines) {
++    const rec = parseRec(line)
++    if (rec === null) continue
++    return typeof rec.type === 'string' && asRec(rec.payload) !== null && !('message' in rec)
++  }
++  return false
++}
++
++function computeCodexUsage(lines: string[], fallbackWindow: number): ContextUsage | null {
++  let usage: ContextUsage | null = null
++  for (let i = lines.length - 1; i >= 0; i--) {
++    const line = lines[i]
++    if (line === undefined || line.length === 0) continue
++    const rec = parseRec(line)
++    if (rec === null) continue
++    const payload = asRec(rec.payload)
++    if (payload === null) continue
++    if (usage === null && rec.type === 'event_msg' && payload.type === 'token_count') {
++      const info = asRec(payload.info)
++      const last = asRec(info?.last_token_usage)
++      if (info === null || last === null) continue
++      const total = toNonNegNumber(last.total_tokens)
++        ?? (toNonNegNumber(last.input_tokens) ?? 0) + (toNonNegNumber(last.output_tokens) ?? 0)
++      if (total === 0) continue
++      const window = toNonNegNumber(info.model_context_window)
++      const effective = window !== null && window > 0 ? window : fallbackWindow
++      usage = { usedTokens: total, pct: effective > 0 ? total / effective : 0 }
++      if (window !== null && window > 0) usage.windowTokens = window
++      continue
++    }
++    if (usage !== null && rec.type === 'turn_context') {
++      const model = sanitizeModelId(payload.model)
++      if (model !== undefined) usage.model = model
++      return usage
++    }
++  }
++  return usage
++}
++
+ /**
+  * Read the TAIL of a transcript file (~256 KB) and compute context usage.
+  *
+diff -ruN -x node_modules -x bun.lock -x bun.lockb -x __pycache__ base/plugin/tests/status/context-hud.test.ts work/plugin/tests/status/context-hud.test.ts
+--- base/plugin/tests/status/context-hud.test.ts	2026-12-10 23:04:28.645842722 +0000
++++ work/plugin/tests/status/context-hud.test.ts	2026-12-11 05:32:50.935297723 +0000
+@@ -135,7 +135,7 @@
+   opts: {
+     dir?: string
+     enabled?: boolean
+-    usage?: { usedTokens: number; pct: number; model?: string } | null
++    usage?: { usedTokens: number; pct: number; model?: string; windowTokens?: number } | null
+     session?: SessionInfoReader
+     windowOverride?: number
+   } = {},
+@@ -453,6 +453,18 @@
+     expect(text).toContain('<i>claude-fable-5</i>') // model line rendered
+   })
+ 
++  test('Codex harness window (usage.windowTokens) beats the model table', async () => {
++    const api = new FakeApi()
++    const hud = makeHud(api, {
++      session: fakeSession({ transcriptPath: '/t/rollout.jsonl' }),
++      usage: { usedTokens: 47_500, pct: 0.1, model: 'gpt-6.2-sol', windowTokens: 475_000 },
++    })
++    await hud.onSessionStart(OWNER)
++    const text = api.sent[0]!.text
++    expect(text).toContain('10% (48k / 475k)')
++    expect(text).toContain('<i>gpt-6.2-sol</i>')
++  })
++
+   test('transcript model wins over hook model (per-turn fresh is authoritative)', async () => {
+     const api = new FakeApi()
+     const hud = makeHud(api, {
+diff -ruN -x node_modules -x bun.lock -x bun.lockb -x __pycache__ base/plugin/tests/status/context-usage.test.ts work/plugin/tests/status/context-usage.test.ts
+--- base/plugin/tests/status/context-usage.test.ts	2026-12-10 23:04:28.645842722 +0000
++++ work/plugin/tests/status/context-usage.test.ts	2026-12-11 05:29:05.848108995 +0000
+@@ -366,3 +366,66 @@
+     expect(formatWindowTokens(1_500_000)).toBe('1500k')
+   })
+ })
++
++// Codex rollout (patch 0018): {timestamp, type, payload} lines.
++function rollout(type: string, payload: Record<string, unknown>): string {
++  return JSON.stringify({ timestamp: '2026-12-11T05:26:18.959Z', type, payload })
++}
++
++function tokenCount(total: number | null, window?: number): string {
++  const info: Record<string, unknown> = {
++    total_token_usage: { input_tokens: 705286, output_tokens: 1554, total_tokens: 706840 },
++  }
++  if (total !== null) {
++    info.last_token_usage = { input_tokens: total - 33, cached_input_tokens: 1, output_tokens: 33, total_tokens: total }
++  }
++  if (window !== undefined) info.model_context_window = window
++  return rollout('event_msg', { type: 'token_count', info })
++}
++
++describe('computeContextUsage — Codex rollout', () => {
++  test('last token_count → total_tokens, harness window, model from turn_context', () => {
++    const lines = [
++      rollout('session_meta', { id: 's' }),
++      rollout('turn_context', { turn_id: 't1', model: 'gpt-6.2-sol' }),
++      tokenCount(10000, 475000),
++      rollout('turn_context', { turn_id: 't2', model: 'gpt-6.2-sol' }),
++      tokenCount(36822, 475000),
++      rollout('event_msg', { type: 'task_complete' }),
++    ]
++    const r = computeContextUsage(lines, 200000)
++    expect(r).not.toBeNull()
++    expect(r!.usedTokens).toBe(36822)
++    expect(r!.windowTokens).toBe(475000)
++    expect(r!.pct).toBeCloseTo(36822 / 475000, 6)
++    expect(r!.model).toBe('gpt-6.2-sol')
++  })
++
++  test('token_count with info=null (rate-limit only) is skipped', () => {
++    const lines = [
++      rollout('turn_context', { model: 'gpt-6.2-sol' }),
++      tokenCount(5000, 475000),
++      rollout('event_msg', { type: 'token_count', info: null }),
++    ]
++    expect(computeContextUsage(lines, 200000)!.usedTokens).toBe(5000)
++  })
++
++  test('no window in event → fallback window, no windowTokens', () => {
++    const lines = [tokenCount(50000)]
++    const r = computeContextUsage(lines, 200000)!
++    expect(r.windowTokens).toBeUndefined()
++    expect(r.pct).toBeCloseTo(0.25, 6)
++    expect(r.model).toBeUndefined()
++  })
++
++  test('zero usage and garbage lines are skipped; none usable → null', () => {
++    expect(computeContextUsage(['{bad', tokenCount(0, 475000)], 200000)).toBeNull()
++    expect(computeContextUsage([rollout('session_meta', { id: 's' })], 200000)).toBeNull()
++  })
++
++  test('Claude transcript path unchanged', () => {
++    const r = computeContextUsage([assistantLine({ input_tokens: 10, cache_read_input_tokens: 90 })], 1000)
++    expect(r!.usedTokens).toBe(100)
++    expect(r!.windowTokens).toBeUndefined()
++  })
++})
