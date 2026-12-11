@@ -36,6 +36,8 @@ PORT_TIMEOUT_S=30
 MONITOR_INTERVAL_S=10
 PANE_COLS=200
 PANE_ROWS=50
+# No quotes or backslashes: it is embedded in a single-quoted shell word.
+BOOTSTRAP_PROMPT="Session started by the launcher. Telegram messages will arrive as channel blocks. Do not call any tool and do not message anyone now; answer with one word: ready."
 UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 
 # Same DM inbox contract as run-agent.sh, but mandatory: Codex has no channel
@@ -43,7 +45,8 @@ UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 # ever reach the agent.
 DM_STATE_DIR="${DM_STATE_DIR:-$AGENT_WS/state/dm-inbox}"
 DM_CHAT_IDS="${DM_CHAT_IDS:-${OWNER_CHAT_ID:?OWNER_CHAT_ID unset}}"
-WATCHER="$WORKDIR/src/chats/hooks/multichat-entrypoint.sh"
+ENTRYPOINT="$WORKDIR/src/chats/hooks/multichat-entrypoint.sh"
+WATCHER="$HERE/codex-inbox-watcher.sh"
 WATCHER_LOG="$LOG_DIR/dm-inbox-watcher.log"
 WATCHER_PIDS=""
 ALERT_CMD="$HERE/notify-owner.sh"
@@ -67,9 +70,12 @@ start_watchers() {
     mkdir -p "$DM_STATE_DIR/chats/$chat_id/inbox"
     CHAT_ID="$chat_id" \
     MULTICHAT_STATE_DIR="$DM_STATE_DIR" \
-    MULTICHAT_WATCH_ONLY=1 \
-    MULTICHAT_TARGET_PANE="$SESSION" \
+    MULTICHAT_ENTRYPOINT="$ENTRYPOINT" \
     MULTICHAT_ALERT_CMD="$ALERT_CMD" \
+    CODEX_HOME="$CODEX_HOME_DIR" \
+    CODEX_BIN="$CODEX" \
+    CODEX_THREAD_FILE="$THREAD_FILE" \
+    WATCH_PARENT_PID="$$" \
       bash "$WATCHER" >>"$WATCHER_LOG" 2>&1 &
     pid=$!
     WATCHER_PIDS="$WATCHER_PIDS $pid"
@@ -125,7 +131,8 @@ CODEX="$(codex_bin)"
 [ -n "$CODEX" ] && [ -x "$CODEX" ] || { log "FATAL: codex binary not found (CODEX_BIN)"; exit 1; }
 [ -d "$WORKDIR" ]      || { log "FATAL: missing $WORKDIR"; exit 1; }
 [ -d "$LIBRARY_DIR" ]  || { log "FATAL: missing $LIBRARY_DIR"; exit 1; }
-[ -f "$WATCHER" ]      || { log "FATAL: watcher missing at $WATCHER (required on codex)"; exit 1; }
+[ -f "$WATCHER" ]      || { log "FATAL: watcher missing at $WATCHER"; exit 1; }
+[ -f "$ENTRYPOINT" ]   || { log "FATAL: plugin entrypoint missing at $ENTRYPOINT"; exit 1; }
 [ -n "$(dm_chat_list)" ] || { log "FATAL: no valid DM chat ids (required on codex)"; exit 1; }
 [ -f "$CODEX_HOME_DIR/auth.json" ] || log "WARNING: no Codex login in CODEX_HOME - the TUI will ask to sign in"
 command -v tmux >/dev/null || { log "FATAL: tmux not installed"; exit 1; }
@@ -159,6 +166,9 @@ LAUNCH_CMD+="; exec '$CODEX'"
 [ -n "$THREAD_ID" ] && LAUNCH_CMD+=" resume '$THREAD_ID'"
 LAUNCH_CMD+=" --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"
 LAUNCH_CMD+=" --add-dir '$LIBRARY_DIR'"
+# A TUI without a first prompt saves no thread, and `codex queue` needs one:
+# a fresh start opens the thread with a short bootstrap turn.
+[ -n "$THREAD_ID" ] || LAUNCH_CMD+=" '$BOOTSTRAP_PROMPT'"
 if [ -n "$THREAD_ID" ]; then log "launching Codex TUI (resume $THREAD_ID)"; else log "launching Codex TUI (new thread)"; fi
 tmux send-keys -t "$SESSION" "$LAUNCH_CMD" Enter
 
@@ -194,7 +204,8 @@ if ! port_listening; then
   exit 1
 fi
 
-# 5c. Watchers: the only inbound path on Codex.
+# 5c. Watchers: the only inbound path on Codex. They hold messages until the
+# thread id is recorded (the bootstrap turn on a fresh start).
 start_watchers || { log "FATAL: no DM inbox watcher started - exiting for respawn"; exit 1; }
 
 # 6. Monitor loop.
