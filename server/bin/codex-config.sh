@@ -60,6 +60,7 @@ CONFIG="$CODEX_HOME_DIR/config.toml"
   echo "[projects.$(toml_str "${PLUGIN_DIR:?PLUGIN_DIR unset}")]"
   echo 'trust_level = "trusted"'
   hook_block SessionStart
+  hook_block UserPromptSubmit
   hook_block Stop
 } > "$CONFIG.tmp"
 mv -f "$CONFIG.tmp" "$CONFIG"

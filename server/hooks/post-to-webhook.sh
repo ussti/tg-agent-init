@@ -40,7 +40,9 @@ echo "[$(date -Is)] $HOOK_EVENT http=$HTTP_CODE" >> "$LOG"
 
 # Stop: block a turn that ended without a reply tool call (2 retries, then a
 # direct Bot API alert to the owner). Synchronous: exit 2 continues the turn.
-if [ "$HOOK_EVENT" = "Stop" ]; then
+# SILENT_REPLY_CHECK=0 turns it off: the Codex runtime sets it, the check reads
+# only the Claude transcript format.
+if [ "$HOOK_EVENT" = "Stop" ] && [ "${SILENT_REPLY_CHECK:-1}" != 0 ]; then
   python3 "$HERE/silent-reply-check.py" "$BODY" "$CHAT_ID" >> "$LOG"
   [ "$?" -eq 2 ] && exit 2
 fi
