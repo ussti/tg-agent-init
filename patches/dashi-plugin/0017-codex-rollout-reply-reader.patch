@@ -1,0 +1,348 @@
+Subject: [PATCH] память читает ответ из журнала Codex
+
+На Codex handoff не знал, что агент отправил в Telegram: читатель
+понимал только транскрипт Claude. Теперь тот же readLastReplyToolArgs
+распознает журнал Codex (строки {type, payload}) и берет текст из
+вызова dashi-channel/reply в текущем ходе.
+
+Ход определяется по turn_id из Stop-хука Codex; writer передает его,
+если он есть. Ответы чужих ходов не берутся, поиск останавливается на
+task_started своего хода. Codex может дописать журнал позже хука,
+поэтому промах перечитывается до трех раз с паузой 300 мс. Путь Claude
+не изменился.
+
+Binary files base/plugin/src/chats/hooks/__pycache__/stop-to-outbox.cpython-312.pyc and work/plugin/src/chats/hooks/__pycache__/stop-to-outbox.cpython-312.pyc differ
+diff -ruN -x node_modules -x bun.lock -x bun.lockb base/plugin/src/memory/transcript-reader.ts work/plugin/src/memory/transcript-reader.ts
+--- base/plugin/src/memory/transcript-reader.ts	2026-12-11 04:12:38.431720653 +0000
++++ work/plugin/src/memory/transcript-reader.ts	2026-12-11 04:14:56.621219062 +0000
+@@ -26,29 +26,134 @@
+ //
+ // All errors swallowed → null. Defensive JSON.parse per-line (partial/
+ // malformed lines skipped, never abort).
++//
++// Codex runtime (patch 0017): the same function also reads a Codex rollout
++// JSONL. Lines there are {type, payload}; a reply is an event_msg
++// item_completed whose item is an McpToolCall to server 'dashi-channel',
++// tool 'reply'. The Stop hook carries turn_id, so the match is by turn, and
++// the walk stops at that turn's task_started. Codex may flush the rollout
++// after the Stop hook fires, so a miss is retried a few times.
+ 
+ import { open, type FileHandle } from 'node:fs/promises'
+ 
+ const TAIL_BYTES = 256 * 1024
+ const REPLY_TOOL_NAME = 'mcp__dashi-channel__reply'
++const CODEX_REPLY_SERVER = 'dashi-channel'
++const CODEX_REPLY_TOOL = 'reply'
++const CODEX_RETRY_ATTEMPTS = 3
++const CODEX_RETRY_DELAY_MS = 300
++
++/** Options for readLastReplyToolArgs. */
++export interface ReadReplyOptions {
++  /** Codex Stop hook turn_id; ignored for Claude transcripts. */
++  turnId?: string
++  /** Delay between Codex re-reads after a miss (tests pass 0). */
++  retryDelayMs?: number
++}
+ 
+-export async function readLastReplyToolArgs(
+-  transcriptPath: string,
+-): Promise<string | null> {
++type Rec = Record<string, unknown>
++
++function isRec(v: unknown): v is Rec {
++  return typeof v === 'object' && v !== null && !Array.isArray(v)
++}
++
++async function readTailLines(transcriptPath: string): Promise<string[]> {
+   let handle: FileHandle | undefined
+   try {
+     handle = await open(transcriptPath, 'r')
+     const st = await handle.stat()
+-    if (st.size === 0) return null
++    if (st.size === 0) return []
+     const len = Math.min(st.size, TAIL_BYTES)
+     const start = st.size - len
+     const buf = Buffer.alloc(len)
+     await handle.read(buf, 0, len, start)
+-    const text = buf.toString('utf8')
+-
++    const split = buf.toString('utf8').split('\n')
+     // Drop possibly-truncated first chunk if we didn't start at byte 0.
+-    const split = text.split('\n')
+-    const lines = (start > 0 ? split.slice(1) : split).filter((l) => l.length > 0)
++    return (start > 0 ? split.slice(1) : split).filter((l) => l.length > 0)
++  } finally {
++    if (handle) {
++      try { await handle.close() } catch { /* harmless close-race */ }
++    }
++  }
++}
++
++function parseLine(raw: string): Rec | null {
++  try {
++    const obj: unknown = JSON.parse(raw)
++    return isRec(obj) ? obj : null
++  } catch {
++    return null
++  }
++}
++
++/** A rollout line has a string `type` and an object `payload` at top level. */
++function isCodexRollout(lines: string[]): boolean {
++  for (let i = lines.length - 1; i >= 0; i--) {
++    const obj = parseLine(lines[i]!)
++    if (!obj) continue
++    return typeof obj.type === 'string' && isRec(obj.payload) && !('message' in obj)
++  }
++  return false
++}
++
++function taskStartedTurnId(payload: Rec): string | undefined {
++  const attr = payload.turn_attribution
++  if (isRec(attr) && typeof attr.turn_id === 'string') return attr.turn_id
++  return typeof payload.turn_id === 'string' ? payload.turn_id : undefined
++}
++
++function codexReplyText(item: Rec): string | null {
++  if (item.type !== 'McpToolCall') return null
++  if (item.server !== CODEX_REPLY_SERVER || item.tool !== CODEX_REPLY_TOOL) return null
++  let args: unknown = item.arguments
++  if (typeof args === 'string') {
++    try { args = JSON.parse(args) } catch { return null }
++  }
++  if (!isRec(args) || typeof args.text !== 'string') return null
++  return args.text
++}
++
++function findCodexReply(lines: string[], turnId: string | undefined): string | null {
++  for (let i = lines.length - 1; i >= 0; i--) {
++    const obj = parseLine(lines[i]!)
++    if (!obj || obj.type !== 'event_msg' || !isRec(obj.payload)) continue
++    const payload = obj.payload
++    if (payload.type === 'task_started') {
++      // Without a turn id the latest task_started bounds the current turn.
++      if (turnId === undefined || taskStartedTurnId(payload) === turnId) return null
++      continue
++    }
++    if (payload.type !== 'item_completed' || !isRec(payload.item)) continue
++    if (turnId !== undefined && payload.turn_id !== turnId) continue
++    const text = codexReplyText(payload.item)
++    if (text !== null) return text
++  }
++  return null
++}
++
++async function readCodexReply(
++  transcriptPath: string,
++  lines: string[],
++  opts: ReadReplyOptions,
++): Promise<string | null> {
++  const delay = opts.retryDelayMs ?? CODEX_RETRY_DELAY_MS
++  let current = lines
++  for (let attempt = 1; ; attempt++) {
++    const found = findCodexReply(current, opts.turnId)
++    if (found !== null || attempt >= CODEX_RETRY_ATTEMPTS) return found
++    if (delay > 0) await new Promise((r) => setTimeout(r, delay))
++    current = await readTailLines(transcriptPath)
++  }
++}
++
++export async function readLastReplyToolArgs(
++  transcriptPath: string,
++  opts: ReadReplyOptions = {},
++): Promise<string | null> {
++  try {
++    const lines = await readTailLines(transcriptPath)
++    if (lines.length === 0) return null
++    if (isCodexRollout(lines)) return await readCodexReply(transcriptPath, lines, opts)
+ 
+     // Walk backward. Stop at the first user message — that's the boundary of
+     // the CURRENT turn. Reply tool calls before that belong to prior turn.
+@@ -106,9 +211,5 @@
+     return null
+   } catch {
+     return null
+-  } finally {
+-    if (handle) {
+-      try { await handle.close() } catch { /* harmless close-race */ }
+-    }
+   }
+ }
+diff -ruN -x node_modules -x bun.lock -x bun.lockb base/plugin/src/memory/writer.ts work/plugin/src/memory/writer.ts
+--- base/plugin/src/memory/writer.ts	2026-12-11 04:12:38.484722752 +0000
++++ work/plugin/src/memory/writer.ts	2026-12-11 04:15:03.271484916 +0000
+@@ -86,7 +86,12 @@
+     //   <real text>            — happy path
+     let agentText = '(no transcript)'
+     if (typeof payload.transcript_path === 'string' && payload.transcript_path) {
+-      const t = await readLastReplyToolArgs(payload.transcript_path)
++      // Codex Stop hooks carry turn_id (passthrough field); Claude's do not.
++      const turnId = (payload as { turn_id?: unknown }).turn_id
++      const t = await readLastReplyToolArgs(
++        payload.transcript_path,
++        typeof turnId === 'string' && turnId ? { turnId } : {},
++      )
+       agentText = t ?? '(no reply tool call)'
+     }
+ 
+diff -ruN -x node_modules -x bun.lock -x bun.lockb base/plugin/tests/memory/codex-transcript.test.ts work/plugin/tests/memory/codex-transcript.test.ts
+--- base/plugin/tests/memory/codex-transcript.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ work/plugin/tests/memory/codex-transcript.test.ts	2026-12-11 04:13:36.047006750 +0000
+@@ -0,0 +1,157 @@
++// Codex runtime: readLastReplyToolArgs over a Codex rollout JSONL.
++//
++// Codex 0.166 records an MCP call as
++//   {"type":"event_msg","payload":{"type":"item_completed","turn_id":T,
++//     "item":{"type":"McpToolCall","server":"dashi-channel","tool":"reply",
++//             "arguments":{"text":...}}}}
++// and opens each turn with {"type":"event_msg","payload":{"type":"task_started",
++// "turn_attribution":{"turn_id":T}}}. The Stop hook carries turn_id.
++
++import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++
++import { readLastReplyToolArgs } from '../../src/memory/transcript-reader.js'
++
++let dir: string
++
++beforeEach(() => {
++  dir = mkdtempSync(join(tmpdir(), 'dashi-codex-transcript-'))
++})
++
++afterEach(() => {
++  rmSync(dir, { recursive: true, force: true })
++})
++
++function write(content: string): string {
++  const p = join(dir, 'rollout.jsonl')
++  writeFileSync(p, content, 'utf8')
++  return p
++}
++
++function line(obj: unknown): string {
++  return JSON.stringify(obj) + '\n'
++}
++
++function meta(): string {
++  return line({ type: 'session_meta', payload: { session_id: 'sid-1' } })
++}
++
++function taskStarted(turnId: string): string {
++  return line({
++    type: 'event_msg',
++    payload: { type: 'task_started', turn_attribution: { turn_id: turnId } },
++  })
++}
++
++function mcpCall(
++  turnId: string,
++  args: unknown,
++  server = 'dashi-channel',
++  tool = 'reply',
++): string {
++  return line({
++    type: 'event_msg',
++    payload: {
++      type: 'item_completed',
++      turn_id: turnId,
++      item: { type: 'McpToolCall', server, tool, arguments: args, status: 'completed' },
++    },
++  })
++}
++
++function agentMessage(turnId: string, text: string): string {
++  return line({
++    type: 'event_msg',
++    payload: {
++      type: 'item_completed',
++      turn_id: turnId,
++      item: { type: 'AgentMessage', content: [{ type: 'Text', text }] },
++    },
++  })
++}
++
++describe('readLastReplyToolArgs on a Codex rollout', () => {
++  test('returns arguments.text of the reply call in the given turn', async () => {
++    const p = write(meta() + taskStarted('t1') + mcpCall('t1', { chat_id: '1', text: 'hi' }))
++    expect(await readLastReplyToolArgs(p, { turnId: 't1' })).toBe('hi')
++  })
++
++  test('ignores a reply from an earlier turn when the current turn has none', async () => {
++    const p = write(
++      meta() +
++      taskStarted('t1') + mcpCall('t1', { text: 'old' }) +
++      taskStarted('t2') + agentMessage('t2', 'thinking'),
++    )
++    expect(await readLastReplyToolArgs(p, { turnId: 't2' })).toBeNull()
++  })
++
++  test('returns the last reply when a turn has several', async () => {
++    const p = write(
++      meta() + taskStarted('t1') +
++      mcpCall('t1', { text: 'first' }) + mcpCall('t1', { text: 'second' }),
++    )
++    expect(await readLastReplyToolArgs(p, { turnId: 't1' })).toBe('second')
++  })
++
++  test('skips calls of other servers and other dashi-channel tools', async () => {
++    const p = write(
++      meta() + taskStarted('t1') +
++      mcpCall('t1', { text: 'right' }) +
++      mcpCall('t1', { text: 'echo' }, 'everything', 'echo') +
++      mcpCall('t1', { chat_id: '1', emoji: 'x' }, 'dashi-channel', 'react'),
++    )
++    expect(await readLastReplyToolArgs(p, { turnId: 't1' })).toBe('right')
++  })
++
++  test('does not pick a reply of a later turn written after ours', async () => {
++    const p = write(
++      meta() +
++      taskStarted('t1') + mcpCall('t1', { text: 'mine' }) +
++      taskStarted('t2') + mcpCall('t2', { text: 'theirs' }),
++    )
++    expect(await readLastReplyToolArgs(p, { turnId: 't1' })).toBe('mine')
++  })
++
++  test('accepts arguments serialized as a JSON string', async () => {
++    const p = write(meta() + taskStarted('t1') + mcpCall('t1', JSON.stringify({ text: 'str' })))
++    expect(await readLastReplyToolArgs(p, { turnId: 't1' })).toBe('str')
++  })
++
++  test('without a turn id, stops at the start of the latest turn', async () => {
++    const p = write(
++      meta() +
++      taskStarted('t1') + mcpCall('t1', { text: 'old' }) +
++      taskStarted('t2'),
++    )
++    expect(await readLastReplyToolArgs(p)).toBeNull()
++  })
++
++  test('without a turn id, returns the reply of the latest turn', async () => {
++    const p = write(meta() + taskStarted('t1') + mcpCall('t1', { text: 'latest' }))
++    expect(await readLastReplyToolArgs(p)).toBe('latest')
++  })
++
++  test('skips malformed lines and non-string text', async () => {
++    const p = write(
++      meta() + taskStarted('t1') +
++      mcpCall('t1', { text: 'good' }) + '{"type":"event_msg","payl\n' +
++      mcpCall('t1', { text: 42 }),
++    )
++    expect(await readLastReplyToolArgs(p, { turnId: 't1' })).toBe('good')
++  })
++
++  test('Claude transcripts still ignore the turn id option', async () => {
++    const p = write(
++      line({ message: { role: 'user', content: [{ type: 'text', text: 'q' }] } }) +
++      line({
++        message: {
++          role: 'assistant',
++          content: [{ type: 'tool_use', name: 'mcp__dashi-channel__reply', input: { text: 'cl' } }],
++        },
++      }),
++    )
++    expect(await readLastReplyToolArgs(p, { turnId: 'whatever' })).toBe('cl')
++  })
++})
