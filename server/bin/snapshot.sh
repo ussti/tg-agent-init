@@ -102,6 +102,22 @@ if [ "$CHANGED" = 1 ]; then
               | git commit-tree "$TREE" "${PARENT_ARGS[@]}")"
   git update-ref "refs/heads/$BRANCH" "$COMMIT" "${PARENT:-}"
   log "ok: snapshot $COMMIT"
+
+# commit-tree is plumbing and never triggers auto-gc, so loose objects pile up
+# forever. Pack them once a week.
+GC_STAMP=".git/snapshot-last-gc"
+GC_INTERVAL_S=$((7 * 24 * 3600))
+NOW="$(date +%s)"
+LAST_GC="$(cat "$GC_STAMP" 2>/dev/null || echo 0)"
+case "$LAST_GC" in ''|*[!0-9]*) LAST_GC=0 ;; esac
+if [ $((NOW - LAST_GC)) -ge "$GC_INTERVAL_S" ]; then
+  if (unset GIT_INDEX_FILE; git gc --quiet) 2>>"$LOG_FILE"; then
+    echo "$NOW" > "$GC_STAMP"
+    log "gc: packed"
+  else
+    log "fail: git gc"
+  fi
+fi
 else
   log "no change"
 fi
