@@ -86,6 +86,8 @@ fi
 check "ensure-swap tests" bash "$KIT/tests/ensure-swap.test.sh"
 check "auth-monitor tests" bash "$KIT/tests/auth-monitor.test.sh"
 check "backup-github tests" bash "$KIT/tests/backup-github.test.sh"
+check "precompact-backup hook tests" bash "$KIT/tests/precompact-backup.test.sh"
+check "snapshot gc tests" bash "$KIT/tests/snapshot-gc.test.sh"
 
 echo "== 3. ratewatch"
 check "ratewatch tests" bash "$KIT/server/tests/ratewatch.test.sh"
