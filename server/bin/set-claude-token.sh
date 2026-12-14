@@ -18,12 +18,20 @@ TARGET="$(auth_conf)"
 # setup-token tokens start with sk-ant-oat; a token cut by a wrapped paste is far shorter.
 TOKEN_RE='^sk-ant-oat[0-9]{2}-[A-Za-z0-9_-]{60,}$'
 
+# A narrow terminal wraps the token, and the copy keeps the break: the first line alone can
+# still look valid while the tail runs as a shell command. Take every line and glue them.
+PASTE_TAIL_WAIT_S=0.5
 if [ -t 0 ]; then
   read -r -s -p "Paste the token from 'claude setup-token' (hidden): " token || token=""
+  # The rest of a pasted token is already buffered; drain it before the shell can see it.
+  # Read by character (non-canonical): a tail pasted without its own newline is not a line
+  # yet, so a line read would leave it for the shell. A newline arrives as an empty char.
+  while IFS= read -r -s -n 1 -t "$PASTE_TAIL_WAIT_S" ch; do token+="$ch"; done
   echo
 else
-  IFS= read -r token || true
+  token="$(cat)"
 fi
+token="$(printf '%s' "$token" | tr -d '\r\n\t ')"
 
 if [ -z "$token" ]; then
   echo "[set-claude-token] no token entered; nothing changed" >&2

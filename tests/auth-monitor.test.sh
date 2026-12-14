@@ -159,4 +159,10 @@ for junk in '' 'has space' 'quote"inside' "${TOK_PFX}oat01-cutbyawrappedpaste"; 
 done
 grep -q PIPEDVALUE "$C/secrets/claude-auth.conf" && ok "old token kept" || bad "old token lost"
 
+echo "-- set-claude-token.sh glues a token wrapped over several lines"
+WRAP_TOK="${TOK_PFX}oat01-WRAPPED$(printf 'y%.0s' $(seq 1 70))"
+printf '%s\r\n%s\n' "${WRAP_TOK:0:40}" "${WRAP_TOK:40}" | setter >/dev/null 2>&1 \
+  && [ "$(cat "$C/secrets/claude-auth.conf")" = "CLAUDE_CODE_OAUTH_TOKEN=\"$WRAP_TOK\"" ] \
+  && ok "wrapped paste stored whole" || bad "wrapped paste cut"
+
 exit "$fail"
