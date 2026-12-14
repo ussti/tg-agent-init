@@ -354,3 +354,9 @@ scripts/sync-core.sh <checkout>    # обновить ядро из исходн
 
 Устройство системы: [ARCHITECTURE.md](ARCHITECTURE.md). Плагин, мозг и патчи к ним:
 [vendor/VENDORED.md](vendor/VENDORED.md).
+
+## Лицензия
+
+Apache License 2.0, текст в [LICENSE](LICENSE). Сторонний код в `vendor/` и скиллы со своим
+файлом лицензии (например, MIT у `kit/skills/dev/senior-brainstorm`) остаются под лицензиями
+своих авторов.
