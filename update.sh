@@ -44,6 +44,17 @@ done
 # ---------------------------------------------------------------- repo
 if [ "$DO_PULL" = "1" ]; then
   [ -d "$KIT_DIR/.git" ] || die "$KIT_DIR is not a git checkout; use --no-pull"
+  # The kit is never edited on a server on purpose: a tracked file that differs is
+  # a hand-applied hotfix that the new version normally already contains. Keep it in
+  # git stash (recoverable with `git stash list` / `git stash show -p`) so the pull
+  # can go through instead of stopping on "local changes would be overwritten".
+  if ! git -C "$KIT_DIR" diff --quiet HEAD -- 2>/dev/null; then
+    say "local edits in the kit, saving them to git stash:"
+    git -C "$KIT_DIR" diff --name-only HEAD -- | sed 's/^/  /'
+    git -C "$KIT_DIR" -c user.name=update.sh -c user.email=update@localhost \
+      stash push -q -m "update.sh $(date -u +%Y%m%dT%H%M%SZ)" \
+      || die "could not save local edits in $KIT_DIR; nothing was changed"
+  fi
   say "pulling the new version"
   git -C "$KIT_DIR" pull --ff-only \
     || die "git pull failed (local edits in $KIT_DIR?); nothing was changed"
