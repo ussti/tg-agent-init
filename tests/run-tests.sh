@@ -89,6 +89,7 @@ check "update.sh pull with local edits" bash "$KIT/tests/update-pull.test.sh"
 check "backup-github tests" bash "$KIT/tests/backup-github.test.sh"
 check "precompact-backup hook tests" bash "$KIT/tests/precompact-backup.test.sh"
 check "snapshot gc tests" bash "$KIT/tests/snapshot-gc.test.sh"
+check "snapshot heavy-file tests" bash "$KIT/tests/snapshot-heavy.test.sh"
 
 echo "== 3. ratewatch"
 check "ratewatch tests" bash "$KIT/server/tests/ratewatch.test.sh"

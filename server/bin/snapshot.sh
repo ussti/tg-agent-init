@@ -16,6 +16,8 @@
 #
 # Excluded (see the .gitignore written below): the built plugin and its
 # node_modules, logs, runtime state, backups. Secrets live outside AGENT_HOME.
+# Also left out on every run: video, model weights and any file over
+# SNAPSHOT_MAX_FILE_MB (agent.conf, default 50, 0 = no limit).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,7 +68,47 @@ WORK_DIR="$(mktemp -d)"
 trap 'find "$WORK_DIR" -mindepth 0 -delete 2>/dev/null || true' EXIT
 export GIT_INDEX_FILE="$WORK_DIR/index"
 
-git add -A
+# Video, model weights and files over SNAPSHOT_MAX_FILE_MB (default 50, 0 = no limit)
+# stay out: they barely compress and are kept elsewhere, and one camera dump once grew
+# a snapshot history to 20 GB and filled the disk. A per-run exclude file applies this
+# also to workspaces whose .gitignore predates the rule; the files themselves stay put.
+SKIP_FILE="$WORK_DIR/exclude"
+# core.excludesFile below replaces the user's global excludes: carry them over.
+GLOBAL_EXCLUDES="$(git config --path --get core.excludesFile 2>/dev/null \
+  || echo "${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore")"
+if [ -f "$GLOBAL_EXCLUDES" ]; then cat "$GLOBAL_EXCLUDES" > "$SKIP_FILE"; else : > "$SKIP_FILE"; fi
+cat >> "$SKIP_FILE" <<'EOF'
+*.[mM][pP]4
+*.[mM][oO][vV]
+*.[mM][kK][vV]
+*.[aA][vV][iI]
+*.[wW][eE][bB][mM]
+*.[mM]4[vV]
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.ckpt
+EOF
+MAX_MB="${SNAPSHOT_MAX_FILE_MB:-50}"
+case "$MAX_MB" in ''|*[!0-9]*) MAX_MB=50 ;; esac
+MAX_MB=$((10#$MAX_MB))
+if [ "$MAX_MB" -gt 0 ]; then
+  BIG_N=0
+  BIG_FIRST=""
+  # A name with a newline cannot be written as one ignore line; such a file stays in.
+  # An unreadable directory must not stop the snapshot, hence the error swallow.
+  while IFS= read -r -d '' f; do
+    case "$f" in *$'\n'*) continue ;; esac
+    # Anchored path, with glob characters, '#', '!' and spaces escaped for gitignore.
+    printf '%s\n' "${f#.}" | sed 's/[][*?\\#! ]/\\&/g' >> "$SKIP_FILE"
+    BIG_N=$((BIG_N + 1))
+    [ -n "$BIG_FIRST" ] || BIG_FIRST="${f#./}"
+  done < <(find . -path ./.git -prune -o -type f -size +"$((MAX_MB * 1024))"k -print0 2>/dev/null || true)
+  [ "$BIG_N" = 0 ] || log "skipped $BIG_N file(s) over $MAX_MB MB, e.g. $BIG_FIRST"
+fi
+
+git -c core.excludesFile="$SKIP_FILE" add -A
 TREE="$(git write-tree)"
 
 PARENT_ARGS=()
