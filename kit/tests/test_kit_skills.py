@@ -18,6 +18,7 @@ YT = SKILLS / "media" / "youtube-transcript" / "scripts" / "yt-transcript.sh"
 REMINDERS = SKILLS / "system" / "quick-reminders" / "scripts" / "reminders.sh"
 SITE_LOGIN = SKILLS / "office" / "site-login" / "site-login"
 FINANCE = SKILLS / "office" / "finance" / "finance-table"
+GROQ = SKILLS / "media" / "groq-voice" / "scripts" / "transcribe.sh"
 SECRET = "sk-test-SECRET-123"
 
 # skill -> skills its "Not for ... use X" lines must point to.
@@ -90,6 +91,81 @@ class YtTranscriptTest(unittest.TestCase):
         res = self.run_script(SECRET)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("transcriptapi request failed", res.stderr)
+        self.assertNotIn(SECRET, res.stdout + res.stderr)
+
+
+class GroqVoiceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        self.argv_log = root / "curl.argv"
+        self.hdr_copy = root / "curl.hdr"
+        # curl logs argv, keeps a copy of the header file it was given, prints a transcript.
+        write_exe(
+            self.bin / "curl",
+            f'printf "%s\\n" "$@" > "{self.argv_log}"\n'
+            'while [ $# -gt 0 ]; do case "$1" in -H) case "$2" in @*) '
+            f'cat "${{2#@}}" > "{self.hdr_copy}" ;; esac ;; esac; shift; done\n'
+            'echo "привет, это тест"\n',
+        )
+        self.audio = root / "file_12.oga"
+        self.audio.write_bytes(b"OggS fake")
+
+    def run_script(self, key: str | None, **extra: str) -> subprocess.CompletedProcess:
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.tmp.name, **extra}
+        if key:
+            env["GROQ_API_KEY"] = key
+        return subprocess.run(
+            ["bash", str(GROQ), str(self.audio)],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+
+    def test_telegram_oga_is_sent_as_ogg_in_russian(self) -> None:
+        res = self.run_script(SECRET)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("привет, это тест", res.stdout)
+        argv = self.argv_log.read_text()
+        self.assertRegex(argv, r"(?m)^file=@/\S+/audio\.ogg$")
+        self.assertIn("--form-string\nlanguage=ru\n", argv)
+        self.assertIn("--form-string\nmodel=whisper-large-v3-turbo\n", argv)
+        self.assertNotIn(SECRET, argv)
+        self.assertIn(SECRET, self.hdr_copy.read_text())
+        self.assertNotIn(SECRET, res.stdout + res.stderr)
+
+    def test_language_auto_lets_whisper_detect(self) -> None:
+        res = self.run_script(SECRET, GROQ_VOICE_LANG="auto")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("language=", self.argv_log.read_text())
+
+    def test_language_override(self) -> None:
+        res = self.run_script(SECRET, GROQ_VOICE_LANG="en")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("language=en", self.argv_log.read_text())
+
+    def test_odd_file_name_never_reaches_form_syntax(self) -> None:
+        odd = Path(self.tmp.name) / "-a,b;type=x.OGA"
+        odd.write_bytes(b"OggS fake")
+        self.audio = odd
+        res = self.run_script(SECRET)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        argv = self.argv_log.read_text()
+        self.assertRegex(argv, r"(?m)^file=@/\S+/audio\.ogg$")
+        self.assertNotIn("a,b", argv)
+
+    def test_no_key_points_to_agent_keys(self) -> None:
+        res = self.run_script(None)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("agent-keys add groq", res.stderr)
+        self.assertFalse(self.argv_log.exists())
+
+    def test_api_failure_exits_nonzero_without_key(self) -> None:
+        write_exe(self.bin / "curl", "exit 22\n")
+        res = self.run_script(SECRET)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Groq request failed", res.stderr)
         self.assertNotIn(SECRET, res.stdout + res.stderr)
 
 
