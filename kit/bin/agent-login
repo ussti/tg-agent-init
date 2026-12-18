@@ -58,6 +58,7 @@ _PINS = read_pins(VERSIONS_FILE)
 VERCEL_CLI_VERSION = _PINS.get("VERCEL_CLI_VERSION", "")
 GWS_CLI_VERSION = _PINS.get("GWS_CLI_VERSION", "")
 GH_INSTALL_URL = "https://github.com/cli/cli#installation"
+GH_DEVICE_URL = "https://github.com/login/device"
 CONSENT_URL = re.compile(r"https://accounts\.google\.com/\S+")
 URL_WAIT_S: float = 30.0
 FINISH_WAIT_S: float = 60.0
@@ -279,8 +280,12 @@ def _google_flow(gws: str) -> int:
 def login_github() -> int:
     """gh device flow: prints a code, the user enters it at github.com/login/device."""
     gh = need("gh", f"Install page: {GH_INSTALL_URL} (the server admin may need to install it)")
+    # gh itself says "open github.com", the wrong page on a server with no browser.
+    print(f"\nGitHub: open {GH_DEVICE_URL} on your computer or phone,\n"
+          "enter the one-time code shown below there, then press Enter here.\n")
+    env = {**os.environ, "GH_BROWSER": "true"}  # no browser here; skip gh's error about it
     return subprocess.run([gh, "auth", "login", "--hostname", "github.com",
-                           "--git-protocol", "https", "--web"]).returncode
+                           "--git-protocol", "https", "--web"], env=env).returncode
 
 
 def vercel_command(subcommand: str) -> list[str] | None:

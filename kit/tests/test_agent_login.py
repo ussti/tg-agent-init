@@ -618,5 +618,20 @@ class ReadPinsTest(unittest.TestCase):
         self.assertRegex(pins["LAST30DAYS_COMMIT"], r"^[0-9a-f]{40}$")
 
 
+class GithubLoginTest(unittest.TestCase):
+    def test_points_to_device_page_and_skips_browser(self) -> None:
+        out = io.StringIO()
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        with mock.patch.object(al, "need", return_value="/usr/bin/gh"), \
+             mock.patch.object(al.subprocess, "run", run), \
+             contextlib.redirect_stdout(out):
+            self.assertEqual(al.login_github(), 0)
+        self.assertIn("https://github.com/login/device", out.getvalue())
+        args, kwargs = run.call_args
+        self.assertEqual(args[0][:3], ["/usr/bin/gh", "auth", "login"])
+        self.assertIn("--web", args[0])
+        self.assertEqual(kwargs["env"]["GH_BROWSER"], "true")
+
+
 if __name__ == "__main__":
     unittest.main()
