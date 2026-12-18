@@ -27,6 +27,21 @@ Read it with `sudo cat`; never `source` it.
 - crontab: `sudo crontab -l -u <user>`
 - the kit: `~<user>/tg-agent-init` and its `update.sh`
 
+## Codex agents (codex-agent-init)
+
+`list-agents.sh` marks them with `(codex)` after the path. They are a different setup:
+
+- config: `<home>/.local/share/codex-agent-init/agent.conf` (`KEY=value`, no quotes):
+  `AGENT_NAME`, `AGENT_HOME` (workspace), `LOG_DIR`, `SECRETS_DIR`
+- the bot is a user unit `krotov-telegram.service` in the agent user's own systemd, not a
+  system unit, so run systemd and the journal as that user:
+  `sudo -u <user> -H bash -lc 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user status krotov-telegram --no-pager'`
+  and the same with `journalctl --user -u krotov-telegram -n 100 --no-pager`
+- the plugin's own check: `sudo -u <user> -H bash -lc 'cd ~/.local/share/codex-agent-init/plugin/plugin && bun run doctor'`
+- update: `sudo -u <user> -H bash -lc '~/codex-agent-init/update.sh'`
+- the bot token and plugin keys are in `~/.local/share/codex-agent-init/plugin/plugin/.env`,
+  kit keys in `SECRETS_DIR/keys.env`; check a key only by count (`grep -c '^KEY=' file`)
+
 ## How you work
 
 - Your file tools (Read, Edit, Write) only reach `/home/doctor`. Everything of an agent

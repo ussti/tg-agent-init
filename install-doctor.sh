@@ -233,7 +233,12 @@ token_is_agents() {  # token_is_agents <token>: the bot id belongs to an agent
     name="$(conf_get "$conf" AGENT_NAME)"
     sec="$(conf_get "$conf" SECRETS_DIR)"
     agent=""
-    if [ -n "$sec" ] && [ -r "$R$sec/channel.conf" ]; then
+    if [ "${conf%/codex-agent-init/agent.conf}" != "$conf" ]; then
+      # A Codex agent (codex-agent-init) keeps its bot token in the plugin's env file.
+      local penv
+      penv="$(dirname "$conf")/plugin/plugin/.env"
+      [ -r "$penv" ] && agent="$(conf_get "$penv" TELEGRAM_BOT_TOKEN)"
+    elif [ -n "$sec" ] && [ -r "$R$sec/channel.conf" ]; then
       agent="$(conf_get "$R$sec/channel.conf" TELEGRAM_BOT_TOKEN)"
     fi
     if [ -z "$agent" ]; then

@@ -124,6 +124,8 @@ check "doctor: CLAUDE.md sends data only to the owner's chat" \
   claude_md_has "only to the owner's chat"
 check "doctor: CLAUDE.md masks tokens" claude_md_has "$MASK_SED"
 check "doctor: CLAUDE.md runs list-agents with sudo" claude_md_has 'sudo ~/bin/list-agents.sh'
+check "doctor: CLAUDE.md knows codex agents" \
+  claude_md_has 'codex-agent-init' 'systemctl --user' 'bun run doctor'
 check "doctor: CLAUDE.md confines file tools to /home/doctor" \
   claude_md_has 'only reach `/home/doctor`' 'sudo -u <user> -H'
 
@@ -148,6 +150,18 @@ OWNER_CHAT_ID="$own"
 LOG_DIR="$ws/logs"
 EOF
   printf 'TELEGRAM_BOT_TOKEN="%s:%s"\n' "$id" "$DUMMY_TAIL" > "$r$sec/channel.conf"
+}
+make_codex_agent() {  # make_codex_agent <root> <user> <name> <bot_id>: a codex-agent-init agent
+  local r="$1" u="$2" n="$3" id="$4"
+  local d="$r/home/$u/.local/share/codex-agent-init"
+  mkdir -p "$d/plugin/plugin"
+  cat > "$d/agent.conf" <<EOF
+AGENT_NAME=$n
+AGENT_HOME=/home/$u/agent
+LOG_DIR=/home/$u/.local/state/codex-agent-init
+SECRETS_DIR=/home/$u/.config/codex-agent-init
+EOF
+  printf 'TELEGRAM_BOT_TOKEN=%s:%s\n' "$id" "$DUMMY_TAIL" > "$d/plugin/plugin/.env"
 }
 la() {  # la <root> [args]: list-agents.sh against a fake root, fake systemctl first
   TG_DOCTOR_ROOT="$1" PATH="$FAKES:$PATH" bash "$SD/list-agents.sh" "${@:2}"
@@ -190,6 +204,18 @@ printf 'ghost-agent.service loaded active running Ghost\n' > "$L2/.fake/units"
 check "list-agents: unit without agent.conf is shown" la_has '^ghost +\? +' "$L2"
 touch "$L2/.fake/inactive"
 check "list-agents: stopped unit shows its state" la_has '^main +alice +failed' "$L2"
+# Codex agents (codex-agent-init): conf under ~/.local/share, a systemd --user unit
+LC="$(new_root lacodex)"
+make_agent "$LC" alice main "$OWNER" 111111111
+make_codex_agent "$LC" carl tcx 444444444
+check "list-agents: codex agent conf path listed" \
+  la_has "^$LC/home/carl/.local/share/codex-agent-init/agent.conf\$" "$LC" --conf-paths
+check "list-agents: codex agent row with user unit and workspace" \
+  la_has '^tcx +carl +active +- +/home/carl/agent \(codex\)$' "$LC"
+check "list-agents: claude agent still listed next to codex" \
+  la_has '^main +alice +active +active +/home/alice/agents/main/.claude$' "$LC"
+check "list-agents: codex unit state asked from the user's manager" \
+  grep -q 'is-active --user -M carl@ krotov-telegram.service' "$LC/.fake/log"
 # m8: an unknown argument is a usage error
 la_bad_arg() {
   local rc=0
@@ -319,6 +345,10 @@ make_agent "$D" alice main "$OWNER" 222222222
 check "doctor: agent's token refused" \
   refused "$D" "$DOC/d.log" "agent's bot" TG_DOCTOR_BOT_TOKEN="$DOCTOR_TOKEN"
 check "doctor: refused token leaves no env file" test ! -e "$D/etc/agent-doctor/env"
+DC="$(new_root dupcodex)"
+make_codex_agent "$DC" carl tcx 222222222
+check "doctor: codex agent's token refused" \
+  refused "$DC" "$DOC/dc.log" "agent's bot" TG_DOCTOR_BOT_TOKEN="$DOCTOR_TOKEN"
 G="$(new_root getme)"
 make_agent "$G" alice main "$OWNER" 111111111
 touch "$G/.fake/getme-fail"
