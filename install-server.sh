@@ -117,10 +117,11 @@ BASE_DIR="${BASE_DIR:-$HOME/agents}"
 # a value that cannot be read or fails its check is simply asked as usual.
 SIBLING=""
 SIBLING_KEYS=""
+SIBLING_CHANNEL_CONF=""
 # conf_val FILE KEY: value of KEY="value" in a kit-written file, never sourced.
-conf_val() { sed -n "s/^$2=\"\(.*\)\"\$/\1/p" "$1" 2>/dev/null | head -1; }
+conf_val() { sed -n "s/^$2=\"\(.*\)\"\$/\1/p" "$1" 2>/dev/null | head -1 || true; }
 # md_val FILE LABEL: the text after **LABEL:** in USER.md.
-md_val() { sed -n "s/^\*\*$2:\*\* *//p" "$1" 2>/dev/null | head -1; }
+md_val() { sed -n "s/^\*\*$2:\*\* *//p" "$1" 2>/dev/null | head -1 || true; }
 # take VAR VALUE VALIDATOR: set VAR when it is still unset and VALUE passes.
 take() {
   [ -z "${!1:-}" ] && [ -n "$2" ] || return 0
@@ -131,7 +132,8 @@ take() {
 # TG_AGENT_FROM_AGENT=none never offers it.
 FROM_AGENT="${TG_AGENT_FROM_AGENT:-}"
 if [ -n "$FROM_AGENT" ] && [ "$FROM_AGENT" != "none" ]; then
-  [ "$FROM_AGENT" != "$AGENT_NAME" ] && [ -f "$BASE_DIR/$FROM_AGENT/.claude/agent.conf" ] \
+  valid_agent_name "$FROM_AGENT" >/dev/null && [ "$FROM_AGENT" != "$AGENT_NAME" ] \
+    && [ -f "$BASE_DIR/$FROM_AGENT/.claude/agent.conf" ] \
     || die "TG_AGENT_FROM_AGENT: no other agent '$FROM_AGENT' in $BASE_DIR"
   SIBLING="$FROM_AGENT"
 elif [ -z "$FROM_AGENT" ] && [ "$NONINTERACTIVE" != "1" ]; then
@@ -141,7 +143,7 @@ elif [ -z "$FROM_AGENT" ] && [ "$NONINTERACTIVE" != "1" ]; then
     # Skip reinstall leftovers (<name>.bak_<stamp>): the folder must carry the agent's name.
     [ -n "$name" ] && [ "$name" != "$AGENT_NAME" ] && [ "$conf" = "$BASE_DIR/$name/.claude/agent.conf" ] || continue
     read -r -p "Agent '$name' already lives here. Take your name, Telegram ID, timezone, language and skill keys from it? [Y/n] " yn || yn=n
-    case "$yn" in n|N) ;; *) SIBLING="$name" ;; esac
+    case "$yn" in [nN]*) ;; *) SIBLING="$name" ;; esac
     break
   done
 fi
@@ -154,10 +156,14 @@ if [ -n "$SIBLING" ]; then
   take TIMEZONE "$(conf_val "$conf" TZ)" valid_timezone
   lang="$(md_val "$user_md" Language)"
   take LANGUAGE "${lang%% to operator*}" valid_plain
-  tg_cfg="$(conf_val "$conf" TELEGRAM_STATE_DIR)/config.json"
-  take VOICE_LANG "$(jq -r '.voice.language // empty' "$tg_cfg" 2>/dev/null || true)" valid_plain
+  tg_state="$(conf_val "$conf" TELEGRAM_STATE_DIR)"
+  [ -z "$tg_state" ] \
+    || take VOICE_LANG "$(jq -r '.voice.language // empty' "$tg_state/config.json" 2>/dev/null || true)" valid_plain
   sib_secrets="$(conf_val "$conf" SECRETS_DIR)"
-  [ ! -f "$sib_secrets/keys.env" ] || SIBLING_KEYS="$sib_secrets/keys.env"
+  if [ -n "$sib_secrets" ]; then
+    [ ! -f "$sib_secrets/keys.env" ] || SIBLING_KEYS="$sib_secrets/keys.env"
+    [ ! -f "$sib_secrets/channel.conf" ] || SIBLING_CHANNEL_CONF="$sib_secrets/channel.conf"
+  fi
   say "taken from $SIBLING; the rest of the questions are about the new agent"
 fi
 ask AGENT_ROLE "Agent role (short)" "Personal assistant" valid_plain
@@ -311,10 +317,12 @@ elif [ -n "$SIBLING_KEYS" ]; then
 fi
 # Pre-keys.env installs kept the Groq key in channel.conf: carry it over unless keys.env has one.
 OLD_CHANNEL_CONF="$SECRETS_DIR.bak_$STAMP/channel.conf"
-if [ -f "$OLD_CHANNEL_CONF" ] && ! grep -q '^GROQ_API_KEY=' "$KEYS_FILE" 2>/dev/null; then
+# A first agent from before keys.env keeps its Groq key only there.
+[ -f "$OLD_CHANNEL_CONF" ] || OLD_CHANNEL_CONF="$SIBLING_CHANNEL_CONF"
+if [ -n "$OLD_CHANNEL_CONF" ] && [ -f "$OLD_CHANNEL_CONF" ] && ! grep -q '^GROQ_API_KEY=' "$KEYS_FILE" 2>/dev/null; then
   old_groq="$(sed -n 's/^GROQ_API_KEY="\([A-Za-z0-9._:\/+=-]*\)"$/\1/p' "$OLD_CHANNEL_CONF" | head -1)"
   if [ -n "$old_groq" ]; then
-    say "carrying the Groq key over from the old channel.conf into keys.env"
+    say "carrying the Groq key over from $OLD_CHANNEL_CONF into keys.env"
     TG_AGENT_KEY_GROQ_OLD="$old_groq" ak_py save TG_AGENT_KEY_GROQ_OLD GROQ_API_KEY "$KEYS_FILE" \
       || say "WARN: the old Groq key could not be carried over"
   fi
@@ -490,7 +498,8 @@ export PATH="$HOME/.local/bin:$PATH"
 if [ "$NONINTERACTIVE" != "1" ]; then
   say "logins -- optional, each can be done later"
   # Logins belong to this Linux user, so a second agent already has the first one's.
-  login_status="$(timeout 90 python3 "$KIT_DIR/kit/bin/agent-login" status 2>/dev/null || true)"
+  AGENT_LOGIN="${TG_AGENT_TEST_AGENT_LOGIN:-$KIT_DIR/kit/bin/agent-login}"
+  login_status="$(timeout 90 python3 "$AGENT_LOGIN" status 2>/dev/null || true)"
   for svc in google github vercel; do
     if grep -Eq "^$svc +logged in" <<<"$login_status"; then
       say "$svc: already logged in"
@@ -498,7 +507,7 @@ if [ "$NONINTERACTIVE" != "1" ]; then
     fi
     read -r -p "Log in to $svc now? [y/N] " yn || yn=n
     case "$yn" in
-      y|Y) python3 "$KIT_DIR/kit/bin/agent-login" "$svc" \
+      y|Y) python3 "$AGENT_LOGIN" "$svc" \
              || say "WARN: $svc login not finished; later: $AGENT_WS/kit/bin/agent-login $svc" ;;
       *) say "later: $AGENT_WS/kit/bin/agent-login $svc" ;;
     esac

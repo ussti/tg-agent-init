@@ -767,7 +767,7 @@ check "sibling: voice language and groq voice taken" jq -e \
 check "sibling: keys.env copied, mode 600, values never printed" bash -c \
   "cmp -s '$SB/.config/tg-agent/firstbot/keys.env' '$SB/.config/tg-agent/secondbot/keys.env' \
    && [ \"\$(stat -c %a '$SB/.config/tg-agent/secondbot/keys.env')\" = 600 ] \
-   && ! grep -q 'cal_sib_1' '$WORK/sib2.log' && grep -q 'taking the skill keys from firstbot' '$WORK/sib2.log'"
+   && ! grep -qE 'cal_sib_1|gsk_sib_1' '$WORK/sib2.log' && grep -q 'taking the skill keys from firstbot' '$WORK/sib2.log'"
 check "sibling: an env value still wins over the first agent" sib_install "$WORK/sib3.log" \
   AGENT_NAME=thirdbot TG_AGENT_FROM_AGENT=firstbot TIMEZONE=UTC WEBHOOK_PORT=18094
 check "sibling: env timezone kept" grep -qx 'TZ="UTC"' "$SB/agents/thirdbot/.claude/agent.conf"
@@ -781,8 +781,38 @@ check "sibling: unattended run without TG_AGENT_FROM_AGENT takes nothing" sib_fa
   AGENT_NAME=sixthbot WEBHOOK_PORT=18097
 check "sibling: nothing taken means the owner ID is missing" bash -c \
   "grep -q 'owner ID must be a positive number' '$WORK/sib5.log' && grep -q 'owner ID must be a positive number' '$WORK/sib6.log'"
+check "sibling: reinstalling the second agent keeps its own keys" sib_install "$WORK/sib7.log" \
+  AGENT_NAME=secondbot TG_AGENT_FROM_AGENT=firstbot WEBHOOK_PORT=18093 TG_AGENT_KEY_CAL=cal_own_2
+check "sibling: own keys.env from .bak_ wins over the first agent's" bash -c \
+  "grep -qx 'CAL_API_KEY=\"cal_own_2\"' '$SB/.config/tg-agent/secondbot/keys.env' \
+   && grep -q 'carrying keys.env over' '$WORK/sib7.log' && ! grep -q 'taking the skill keys' '$WORK/sib7.log'"
+check "sibling: a path in TG_AGENT_FROM_AGENT is refused" sib_fails "$WORK/sib8.log" \
+  AGENT_NAME=eighthbot TG_AGENT_FROM_AGENT=../agents/firstbot WEBHOOK_PORT=18098
+# Interactive: the question finds the first agent, a .bak_ leftover is skipped,
+# and a login the Linux user already has is not offered again.
+cp -a "$SB/agents/firstbot" "$SB/agents/aaa.bak_20000101_000000"
+sed -i 's/^OPERATOR_NAME=.*/OPERATOR_NAME="Wrong Owner"/' "$SB/agents/aaa.bak_20000101_000000/.claude/agent.conf"
+cat > "$WORK/fake-agent-login" <<'PYEOF'
+import sys
+if sys.argv[1:] == ["status"]:
+    print("google  logged in\ngithub  -\nvercel  -")
+PYEOF
+# sib_interactive NAME FIRST_ANSWER LOG: installer with answers on stdin, no NONINTERACTIVE.
+sib_interactive() {
+  { printf '%s\n' "$2"; printf '\n%.0s' {1..60}; } | env -u TG_AGENT_NONINTERACTIVE HOME="$SB" \
+    TG_AGENT_TEST_SKIP_GETME=1 TG_AGENT_TEST_SKIP_BUN=1 TG_AGENT_BOT_TOKEN="$DUMMY_TOKEN" \
+    TG_AGENT_TEST_AGENT_LOGIN="$WORK/fake-agent-login" BASE_DIR="$SB/agents" AGENT_NAME="$1" \
+    WEBHOOK_PORT="$4" bash "$KIT/install-server.sh" --no-systemd --no-cron --no-live-test > "$3" 2>&1
+}
+check "sibling: interactive Enter on [Y/n] installs" sib_interactive interbot "" "$WORK/sib9.log" 18099
+check "sibling: interactive run takes from the first agent, skips the .bak_ leftover" bash -c \
+  "grep -qx 'OPERATOR_NAME=\"Test Owner\"' '$SB/agents/interbot/.claude/agent.conf' \
+   && grep -q 'taken from firstbot' '$WORK/sib9.log'"
 check "installer skips logins the Linux user already has" bash -c \
-  "grep -q 'agent-login\" status' '$KIT/install-server.sh' && grep -q 'already logged in' '$KIT/install-server.sh'"
+  "grep -q 'google: already logged in' '$WORK/sib9.log' && grep -q 'later: .*agent-login github' '$WORK/sib9.log' \
+   && ! grep -q 'later: .*agent-login google' '$WORK/sib9.log'"
+sib_interactive ninthbot no "$WORK/sib10.log" 18100 || true
+check "sibling: interactive answer 'no' takes nothing" bash -c "! grep -q 'taken from' '$WORK/sib10.log'"
 check "--no-systemd banner: no systemctl hint, manual start shown" bash -c \
   "! grep -q 'systemctl status' '$WORK/keys1.log' && grep -q 'run-agent.sh' '$WORK/keys1.log'"
 check "banner prints add-keys with the SECRETS_DIR prefix" \
