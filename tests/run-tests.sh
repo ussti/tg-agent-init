@@ -741,6 +741,48 @@ keys_install "$GH_OLD" "$WORK/groq3.log" TG_AGENT_KEY_GROQ=gsk_fresh_9 || true
 check "an explicit groq key beats the old channel.conf one" bash -c \
   "grep -qx 'GROQ_API_KEY=\"gsk_fresh_9\"' '$GSEC/keys.env' && \
    [ \"\$(grep -c '^GROQ_API_KEY=' '$GSEC/keys.env')\" = 1 ]"
+# A second agent takes the owner answers and the skill keys from the first one.
+SB="$WORK/siblinghome"
+sib_install() {  # sib_install LOG [VAR=value ...]
+  local log="$1"; shift
+  mkdir -p "$SB"
+  env "$@" HOME="$SB" TG_AGENT_NONINTERACTIVE=1 TG_AGENT_TEST_SKIP_GETME=1 \
+    TG_AGENT_TEST_SKIP_BUN=1 TG_AGENT_BOT_TOKEN="$DUMMY_TOKEN" BASE_DIR="$SB/agents" \
+    bash "$KIT/install-server.sh" --no-systemd --no-cron --no-live-test > "$log" 2>&1
+}
+check "sibling: first agent installed" sib_install "$WORK/sib1.log" AGENT_NAME=firstbot \
+  OWNER_CHAT_ID="$OWNER" OPERATOR_NAME="Test Owner" OPERATOR_ADDRESS="Boss" \
+  TIMEZONE=Asia/Makassar LANGUAGE=Russian VOICE_LANG=ru WEBHOOK_PORT=18092 \
+  TG_AGENT_KEY_CAL=cal_sib_1 TG_AGENT_KEY_GROQ=gsk_sib_1
+check "sibling: second agent needs only its own answers" sib_install "$WORK/sib2.log" \
+  AGENT_NAME=secondbot TG_AGENT_FROM_AGENT=firstbot WEBHOOK_PORT=18093
+S2="$SB/agents/secondbot/.claude"
+check "sibling: owner, Telegram ID and timezone taken" bash -c \
+  "grep -qx 'OWNER_CHAT_ID=\"$OWNER\"' '$S2/agent.conf' && grep -qx 'OPERATOR_NAME=\"Test Owner\"' '$S2/agent.conf' \
+   && grep -qx 'TZ=\"Asia/Makassar\"' '$S2/agent.conf'"
+check "sibling: address and language taken into USER.md" bash -c \
+  "grep -qx '\*\*Address as:\*\* Boss' '$S2/core/USER.md' && grep -q '^\*\*Language:\*\* Russian to operator' '$S2/core/USER.md'"
+check "sibling: voice language and groq voice taken" jq -e \
+  '.voice.language == "ru" and .voice.provider == "groq"' "$S2/state/telegram/config.json"
+check "sibling: keys.env copied, mode 600, values never printed" bash -c \
+  "cmp -s '$SB/.config/tg-agent/firstbot/keys.env' '$SB/.config/tg-agent/secondbot/keys.env' \
+   && [ \"\$(stat -c %a '$SB/.config/tg-agent/secondbot/keys.env')\" = 600 ] \
+   && ! grep -q 'cal_sib_1' '$WORK/sib2.log' && grep -q 'taking the skill keys from firstbot' '$WORK/sib2.log'"
+check "sibling: an env value still wins over the first agent" sib_install "$WORK/sib3.log" \
+  AGENT_NAME=thirdbot TG_AGENT_FROM_AGENT=firstbot TIMEZONE=UTC WEBHOOK_PORT=18094
+check "sibling: env timezone kept" grep -qx 'TZ="UTC"' "$SB/agents/thirdbot/.claude/agent.conf"
+sib_fails() { ! sib_install "$@"; }
+check "sibling: unknown TG_AGENT_FROM_AGENT stops the installer" sib_fails "$WORK/sib4.log" \
+  AGENT_NAME=fourthbot TG_AGENT_FROM_AGENT=nosuchbot WEBHOOK_PORT=18095
+check "sibling: the stop names the variable" grep -q "TG_AGENT_FROM_AGENT: no other agent 'nosuchbot'" "$WORK/sib4.log"
+check "sibling: TG_AGENT_FROM_AGENT=none takes nothing" sib_fails "$WORK/sib5.log" \
+  AGENT_NAME=fifthbot TG_AGENT_FROM_AGENT=none WEBHOOK_PORT=18096
+check "sibling: unattended run without TG_AGENT_FROM_AGENT takes nothing" sib_fails "$WORK/sib6.log" \
+  AGENT_NAME=sixthbot WEBHOOK_PORT=18097
+check "sibling: nothing taken means the owner ID is missing" bash -c \
+  "grep -q 'owner ID must be a positive number' '$WORK/sib5.log' && grep -q 'owner ID must be a positive number' '$WORK/sib6.log'"
+check "installer skips logins the Linux user already has" bash -c \
+  "grep -q 'agent-login\" status' '$KIT/install-server.sh' && grep -q 'already logged in' '$KIT/install-server.sh'"
 check "--no-systemd banner: no systemctl hint, manual start shown" bash -c \
   "! grep -q 'systemctl status' '$WORK/keys1.log' && grep -q 'run-agent.sh' '$WORK/keys1.log'"
 check "banner prints add-keys with the SECRETS_DIR prefix" \
