@@ -17,6 +17,10 @@
 # Flags: --no-systemd, --no-cron, --no-live-test.
 # Re-running with an existing agent name moves the old workspace and secrets
 # aside (*.bak_<timestamp>); nothing is deleted.
+# A second agent: when another agent already lives in BASE_DIR, one question
+# takes the owner's name, address, Telegram ID, timezone, languages and skill
+# keys from it (TG_AGENT_FROM_AGENT=<name> does it unattended, =none never), and
+# logins this Linux user already has are not offered again.
 set -euo pipefail
 
 KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,7 +39,7 @@ for arg in "$@"; do
     --no-systemd) DO_SYSTEMD=0 ;;
     --no-cron) DO_CRON=0 ;;
     --no-live-test) DO_LIVE_TEST=0 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "unknown flag: $arg" >&2; exit 2 ;;
   esac
 done
@@ -106,6 +110,62 @@ node_major="${node_ver#v}"; node_major="${node_major%%.*}"
 # ---------------------------------------------------------------- answers
 echo "== tg-agent installer =="
 ask AGENT_NAME "Agent name (lowercase, used for folders and units)" "assistant" valid_agent_name
+BASE_DIR="${BASE_DIR:-$HOME/agents}"
+
+# A second agent on this server: offer the owner answers and the skill keys of an agent
+# that is already here, so only the new agent's own answers are asked. Env vars still win;
+# a value that cannot be read or fails its check is simply asked as usual.
+SIBLING=""
+SIBLING_KEYS=""
+SIBLING_CHANNEL_CONF=""
+# conf_val FILE KEY: value of KEY="value" in a kit-written file, never sourced.
+conf_val() { sed -n "s/^$2=\"\(.*\)\"\$/\1/p" "$1" 2>/dev/null | head -1 || true; }
+# md_val FILE LABEL: the text after **LABEL:** in USER.md.
+md_val() { sed -n "s/^\*\*$2:\*\* *//p" "$1" 2>/dev/null | head -1 || true; }
+# take VAR VALUE VALIDATOR: set VAR when it is still unset and VALUE passes.
+take() {
+  [ -z "${!1:-}" ] && [ -n "$2" ] || return 0
+  "$3" "$2" >/dev/null || return 0
+  printf -v "$1" '%s' "$2"
+}
+# TG_AGENT_FROM_AGENT=<name> takes from that agent without asking (also unattended);
+# TG_AGENT_FROM_AGENT=none never offers it.
+FROM_AGENT="${TG_AGENT_FROM_AGENT:-}"
+if [ -n "$FROM_AGENT" ] && [ "$FROM_AGENT" != "none" ]; then
+  valid_agent_name "$FROM_AGENT" >/dev/null && [ "$FROM_AGENT" != "$AGENT_NAME" ] \
+    && [ -f "$BASE_DIR/$FROM_AGENT/.claude/agent.conf" ] \
+    || die "TG_AGENT_FROM_AGENT: no other agent '$FROM_AGENT' in $BASE_DIR"
+  SIBLING="$FROM_AGENT"
+elif [ -z "$FROM_AGENT" ] && [ "$NONINTERACTIVE" != "1" ]; then
+  for conf in "$BASE_DIR"/*/.claude/agent.conf; do
+    [ -f "$conf" ] || continue
+    name="$(conf_val "$conf" AGENT_NAME)"
+    # Skip reinstall leftovers (<name>.bak_<stamp>): the folder must carry the agent's name.
+    [ -n "$name" ] && [ "$name" != "$AGENT_NAME" ] && [ "$conf" = "$BASE_DIR/$name/.claude/agent.conf" ] || continue
+    read -r -p "Agent '$name' already lives here. Take your name, Telegram ID, timezone, language and skill keys from it? [Y/n] " yn || yn=n
+    case "$yn" in [nN]*) ;; *) SIBLING="$name" ;; esac
+    break
+  done
+fi
+if [ -n "$SIBLING" ]; then
+  conf="$BASE_DIR/$SIBLING/.claude/agent.conf"
+  user_md="$BASE_DIR/$SIBLING/.claude/core/USER.md"
+  take OPERATOR_NAME "$(conf_val "$conf" OPERATOR_NAME)" valid_plain
+  take OPERATOR_ADDRESS "$(md_val "$user_md" 'Address as')" valid_plain
+  take OWNER_CHAT_ID "$(conf_val "$conf" OWNER_CHAT_ID)" valid_owner_id
+  take TIMEZONE "$(conf_val "$conf" TZ)" valid_timezone
+  lang="$(md_val "$user_md" Language)"
+  take LANGUAGE "${lang%% to operator*}" valid_plain
+  tg_state="$(conf_val "$conf" TELEGRAM_STATE_DIR)"
+  [ -z "$tg_state" ] \
+    || take VOICE_LANG "$(jq -r '.voice.language // empty' "$tg_state/config.json" 2>/dev/null || true)" valid_plain
+  sib_secrets="$(conf_val "$conf" SECRETS_DIR)"
+  if [ -n "$sib_secrets" ]; then
+    [ ! -f "$sib_secrets/keys.env" ] || SIBLING_KEYS="$sib_secrets/keys.env"
+    [ ! -f "$sib_secrets/channel.conf" ] || SIBLING_CHANNEL_CONF="$sib_secrets/channel.conf"
+  fi
+  say "taken from $SIBLING; the rest of the questions are about the new agent"
+fi
 ask AGENT_ROLE "Agent role (short)" "Personal assistant" valid_plain
 ask ROLE_DESCRIPTION "Role description" "Personal assistant, strategist and coach." valid_plain
 ask CHARACTER "Character / tone" "Direct, concrete, no flattery." valid_plain
@@ -118,7 +178,6 @@ ask VOICE_LANG "Voice transcription language code" "en" valid_plain
 # Not asked: defaults fit every first install; env vars override them.
 AGENT_MODEL="${AGENT_MODEL:-opus}"
 PRIMARY_MODEL="${PRIMARY_MODEL:-Claude Opus}"
-BASE_DIR="${BASE_DIR:-$HOME/agents}"
 if [ -z "${WEBHOOK_PORT:-}" ]; then
   WEBHOOK_PORT="${TG_AGENT_PORT_FROM:-$DEFAULT_WEBHOOK_PORT}"
   while ss -ltnH "sport = :$WEBHOOK_PORT" | grep -q . && [ "$WEBHOOK_PORT" -lt "$MAX_PORT" ]; do
@@ -251,13 +310,19 @@ if [ -f "$SECRETS_DIR.bak_$STAMP/keys.env" ]; then
   say "carrying keys.env over from $SECRETS_DIR.bak_$STAMP"
   ( umask 077; cp "$SECRETS_DIR.bak_$STAMP/keys.env" "$KEYS_FILE" )
   chmod 600 "$KEYS_FILE"
+elif [ -n "$SIBLING_KEYS" ]; then
+  say "taking the skill keys from $SIBLING"
+  ( umask 077; cp "$SIBLING_KEYS" "$KEYS_FILE" )
+  chmod 600 "$KEYS_FILE"
 fi
 # Pre-keys.env installs kept the Groq key in channel.conf: carry it over unless keys.env has one.
 OLD_CHANNEL_CONF="$SECRETS_DIR.bak_$STAMP/channel.conf"
-if [ -f "$OLD_CHANNEL_CONF" ] && ! grep -q '^GROQ_API_KEY=' "$KEYS_FILE" 2>/dev/null; then
+# A first agent from before keys.env keeps its Groq key only there.
+[ -f "$OLD_CHANNEL_CONF" ] || OLD_CHANNEL_CONF="$SIBLING_CHANNEL_CONF"
+if [ -n "$OLD_CHANNEL_CONF" ] && [ -f "$OLD_CHANNEL_CONF" ] && ! grep -q '^GROQ_API_KEY=' "$KEYS_FILE" 2>/dev/null; then
   old_groq="$(sed -n 's/^GROQ_API_KEY="\([A-Za-z0-9._:\/+=-]*\)"$/\1/p' "$OLD_CHANNEL_CONF" | head -1)"
   if [ -n "$old_groq" ]; then
-    say "carrying the Groq key over from the old channel.conf into keys.env"
+    say "carrying the Groq key over from $OLD_CHANNEL_CONF into keys.env"
     TG_AGENT_KEY_GROQ_OLD="$old_groq" ak_py save TG_AGENT_KEY_GROQ_OLD GROQ_API_KEY "$KEYS_FILE" \
       || say "WARN: the old Groq key could not be carried over"
   fi
@@ -432,10 +497,17 @@ find -L "$AGENT_WS/skills" -name '*.sh' -exec chmod +x {} +
 export PATH="$HOME/.local/bin:$PATH"
 if [ "$NONINTERACTIVE" != "1" ]; then
   say "logins -- optional, each can be done later"
+  # Logins belong to this Linux user, so a second agent already has the first one's.
+  AGENT_LOGIN="${TG_AGENT_TEST_AGENT_LOGIN:-$KIT_DIR/kit/bin/agent-login}"
+  login_status="$(timeout 90 python3 "$AGENT_LOGIN" status 2>/dev/null || true)"
   for svc in google github vercel; do
+    if grep -Eq "^$svc +logged in" <<<"$login_status"; then
+      say "$svc: already logged in"
+      continue
+    fi
     read -r -p "Log in to $svc now? [y/N] " yn || yn=n
     case "$yn" in
-      y|Y) python3 "$KIT_DIR/kit/bin/agent-login" "$svc" \
+      y|Y) python3 "$AGENT_LOGIN" "$svc" \
              || say "WARN: $svc login not finished; later: $AGENT_WS/kit/bin/agent-login $svc" ;;
       *) say "later: $AGENT_WS/kit/bin/agent-login $svc" ;;
     esac
