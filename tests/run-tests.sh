@@ -54,7 +54,7 @@ done < <(find "$KIT/server" "$KIT/scripts" "$KIT/core/hooks" "$KIT/core/scripts"
            "$KIT/install-doctor.sh" "$KIT/prepare-server.sh" "$KIT/ensure-swap.sh" -name '*.sh' -type f | sort)
 check "python syntax" python3 -m py_compile "$KIT/scripts/render-template.py" \
   "$KIT/server/hooks/silent-reply-check.py" "$KIT/server/fleet/mcp-smoke.py" \
-  "$KIT/server/hooks/telegram-confirm.py" "$KIT/kit/bin/telegram-login.py" \
+  "$KIT/server/hooks/telegram-confirm.py" "$KIT/kit/bin/telegram-login.py" "$KIT/kit/bin/tinyqr.py" \
   "$KIT/tests/fake-brain-mcp.py" "$KIT/scripts/bump-versions.py" \
   "$KIT/scripts/migrate-ws-settings.py" \
   "$KIT/server/bin/secret-scan.py"
@@ -104,6 +104,8 @@ check "agent-selfcheck unit tests" env PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s "$KIT/kit/tests" -p 'test_agent_selfcheck.py'
 check "agent-telegram unit tests" env PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s "$KIT/kit/tests" -p 'test_agent_telegram.py'
+check "telegram QR login unit tests" env PYTHONDONTWRITEBYTECODE=1 \
+  python3 -m unittest discover -s "$KIT/kit/tests" -p 'test_telegram_login.py'
 check "bump-versions unit tests" env PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s "$KIT/scripts/tests"
 check "rotate-warm unit tests" env PYTHONDONTWRITEBYTECODE=1 \

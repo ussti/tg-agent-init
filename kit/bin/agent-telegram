@@ -3,7 +3,7 @@
 
 Installs chigwell/telegram-mcp at the commit pinned in kit/versions.env (clean
 checkout, its own venv, hash-locked dependencies from upstream uv.lock), logs in
-with phone + code (+ 2FA password) and registers a stdio MCP server "telegram"
+by QR code or phone + code (+ 2FA password) and registers a stdio MCP server "telegram"
 for the agent runtime. The session lives in telegram.env in the agent's secrets
 dir (mode 600); it never goes to stdout, argv or logs.
 
