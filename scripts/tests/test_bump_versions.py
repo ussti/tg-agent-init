@@ -23,6 +23,8 @@ PINS_TEXT = (
     "CRAWL4AI_VERSION=0.9.4\n"
     "LAST30DAYS_REPO=https://github.com/mvanhorn/last30days-skill\n"
     f"LAST30DAYS_COMMIT={OLD}\n"
+    "TELEGRAM_MCP_REPO=https://github.com/chigwell/telegram-mcp\n"
+    f"TELEGRAM_MCP_COMMIT={OLD}\n"
     "DOCTOR_BOT_TAG=v1.6.0\n"
 )
 
@@ -149,6 +151,21 @@ class BumpTest(unittest.TestCase):
         self.assertFalse(changed)
         row = next(r for r in rows if r.key == "LAST30DAYS_COMMIT")
         self.assertTrue(row.status.startswith("skipped"))
+
+    def test_telegram_mcp_bumps_to_newest_tag_commit(self) -> None:
+        rows, changed = self.run_check(registry(), FakeGit({"v3.9.4": OLD, "v3.26.0": NEW}))
+        self.assertTrue(changed)
+        self.assertIn(f"TELEGRAM_MCP_COMMIT={NEW}\n", self.path.read_text())
+        row = next(r for r in rows if r.key == "TELEGRAM_MCP_COMMIT")
+        self.assertEqual(row.item, "telegram-mcp")
+        self.assertIn(f"chigwell/telegram-mcp/compare/{OLD[:12]}...{NEW[:12]}", row.changes)
+
+    def test_telegram_mcp_missing_pin_is_an_error_row(self) -> None:
+        self.path.write_text(PINS_TEXT.replace(f"TELEGRAM_MCP_COMMIT={OLD}\n", ""))
+        rows, changed = self.run_check(registry(), FakeGit({"v3.9.4": OLD}))
+        self.assertFalse(changed)
+        row = next(r for r in rows if r.key == "TELEGRAM_MCP_COMMIT")
+        self.assertTrue(row.status.startswith("error"))
 
     def test_yt_dlp_is_report_only(self) -> None:
         rows, changed = self.run_check(registry(yt="2027.1.1"), FakeGit({"v3.9.4": OLD}))

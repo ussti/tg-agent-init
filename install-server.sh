@@ -522,6 +522,15 @@ if [ "$NONINTERACTIVE" != "1" ]; then
            || say "WARN: backup not set up; later: $AGENT_WS/bin/backup-github.sh setup" ;;
     esac
   fi
+  # The owner's personal Telegram account (telegram-mcp). Off by default; never taken
+  # from another agent on this server: each agent logs in on its own.
+  AGENT_TELEGRAM="${TG_AGENT_TEST_AGENT_TELEGRAM:-$AGENT_WS/kit/bin/agent-telegram}"
+  read -r -p "Connect your personal Telegram account to the agent (it can read and send messages as you)? [y/N] " yn || yn=n
+  case "$yn" in
+    y|Y) python3 "$AGENT_TELEGRAM" setup \
+           || say "WARN: Telegram account not connected; later: $AGENT_WS/kit/bin/agent-telegram setup" ;;
+    *) say "later: $AGENT_WS/kit/bin/agent-telegram setup" ;;
+  esac
 fi
 
 # Claude login. Preferred: a 'claude setup-token' token (lives about a year). /login works
@@ -642,5 +651,6 @@ fi
 echo "  add keys:   SECRETS_DIR='$SECRETS_DIR' AGENT_NAME='$AGENT_NAME' \\"
 echo "              '$AGENT_WS/kit/bin/agent-keys' add <service>   (list | setup; then restart the agent)"
 echo "  logins:     '$AGENT_WS/kit/bin/agent-login' google | github | vercel | status"
+echo "  telegram:   '$AGENT_WS/kit/bin/agent-telegram' setup | status | remove   (your own account, optional)"
 echo "  next:       write /onboard to the bot -- it asks about you and fills the profile"
 bash "$KIT_DIR/server/doctor/doctor-hint.sh" || true

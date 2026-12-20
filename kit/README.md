@@ -62,6 +62,7 @@ Third-party programs come only from their official source, at the pinned version
 | agent-browser | npm `agent-browser` (Vercel Labs), version in `versions.env` | Apache-2.0 |
 | crawl4ai | pipx `crawl4ai`, version in `versions.env` | Apache-2.0 |
 | last30days | git `mvanhorn/last30days-skill` at the commit pinned in `versions.env` | MIT |
+| telegram-mcp (optional, `agent-telegram setup`) | git `chigwell/telegram-mcp` at the commit pinned in `versions.env`, dependencies hash-locked from its `uv.lock` | Apache-2.0 |
 | gws | pipx `gws-cli`, version in `versions.env` | MIT |
 | Vercel | plugin `vercel@claude-plugins-official`, CLI `vercel`, version in `versions.env` | see upstream |
 | GitHub | `gh`, install per https://github.com/cli/cli#installation | see upstream |

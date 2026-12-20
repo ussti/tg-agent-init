@@ -54,6 +54,7 @@ done < <(find "$KIT/server" "$KIT/scripts" "$KIT/core/hooks" "$KIT/core/scripts"
            "$KIT/install-doctor.sh" "$KIT/prepare-server.sh" "$KIT/ensure-swap.sh" -name '*.sh' -type f | sort)
 check "python syntax" python3 -m py_compile "$KIT/scripts/render-template.py" \
   "$KIT/server/hooks/silent-reply-check.py" "$KIT/server/fleet/mcp-smoke.py" \
+  "$KIT/server/hooks/telegram-confirm.py" "$KIT/kit/bin/telegram-login.py" \
   "$KIT/tests/fake-brain-mcp.py" "$KIT/scripts/bump-versions.py" \
   "$KIT/scripts/migrate-ws-settings.py" \
   "$KIT/server/bin/secret-scan.py"
@@ -101,6 +102,8 @@ check "kit skills unit tests" env PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s "$KIT/kit/tests" -p 'test_kit_skills.py'
 check "agent-selfcheck unit tests" env PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s "$KIT/kit/tests" -p 'test_agent_selfcheck.py'
+check "agent-telegram unit tests" env PYTHONDONTWRITEBYTECODE=1 \
+  python3 -m unittest discover -s "$KIT/kit/tests" -p 'test_agent_telegram.py'
 check "bump-versions unit tests" env PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s "$KIT/scripts/tests"
 check "rotate-warm unit tests" env PYTHONDONTWRITEBYTECODE=1 \
@@ -380,6 +383,11 @@ check "secrets deny rules: Read and Edit, no redundant Write" jq -e --arg s "$SE
   '.permissions.deny | (index("Read(\($s)/**)") != null) and (index("Edit(\($s)/**)") != null)
    and (index("Write(\($s)/**)") == null)' "$PLUGIN/.claude/settings.json"
 check "channel rule appended to rules.md" grep -q "## Telegram channel" "$WS/core/rules.md"
+check "owner's Telegram account rule appended to rules.md" \
+  grep -q "^## Owner's Telegram account" "$WS/core/rules.md"
+check "plugin settings: telegram-confirm PreToolUse hook" jq -e \
+  '[.hooks.PreToolUse[] | select(.matcher == "mcp__telegram__.*") | .hooks[].command
+    | select(test("/hooks/telegram-confirm\\.py$"))] | length == 1' "$PLUGIN/.claude/settings.json"
 check "web-tool routing table in rules.md" bash -c \
   "grep -q '## Which internet tool' '$WS/core/rules.md' && \
    test \$(grep -cE '^\\| .* \\| (WebSearch|WebFetch|crawl4ai|agent-browser|perplexity-research|last30days)' '$WS/core/rules.md') -ge 6"
@@ -811,6 +819,8 @@ check "sibling: interactive run takes from the first agent, skips the .bak_ left
 check "installer skips logins the Linux user already has" bash -c \
   "grep -q 'google: already logged in' '$WORK/sib9.log' && grep -q 'later: .*agent-login github' '$WORK/sib9.log' \
    && ! grep -q 'later: .*agent-login google' '$WORK/sib9.log'"
+check "sibling: Telegram account question defaults to No" \
+  grep -q 'later: .*agent-telegram setup' "$WORK/sib9.log"
 sib_interactive ninthbot no "$WORK/sib10.log" 18100 || true
 check "sibling: interactive answer 'no' takes nothing" bash -c "! grep -q 'taken from' '$WORK/sib10.log'"
 check "--no-systemd banner: no systemctl hint, manual start shown" bash -c \

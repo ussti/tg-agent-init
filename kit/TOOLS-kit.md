@@ -76,3 +76,17 @@ A new key works after the agent restarts.
 ```
 
 Run them in the terminal on the server, not through the bot.
+
+### Owner's Telegram account (optional)
+
+`mcp__telegram__*` tools act as the owner's own Telegram account (telegram-mcp, pinned).
+Reads are free. Sending, forwarding, editing, deleting, joining or leaving, contacts and
+chat admin need the owner's explicit yes in the bot chat first; a hook blocks them otherwise.
+
+```bash
+"$AGENT_WS/kit/bin/agent-telegram" setup     # api_id/api_hash from my.telegram.org/apps, phone, code
+"$AGENT_WS/kit/bin/agent-telegram" status
+"$AGENT_WS/kit/bin/agent-telegram" remove    # then Telegram > Settings > Devices
+```
+
+Run them in the terminal on the server, not through the bot. Takes effect after a restart.
