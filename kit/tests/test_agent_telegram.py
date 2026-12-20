@@ -265,6 +265,24 @@ class ClaudeRegisterTests(Base):
         self.assertFalse(at.unregister(self.ctx))
         self.assertIn("telegram", self.mcp())
 
+    def test_entry_of_another_install_is_refused_and_kept(self) -> None:
+        other = at.Context(runtime="claude", secrets_dir=self.tmp / "elsewhere",
+                           plugin_dir=self.plugin)
+        at.register(other)
+        before = self.mcp()
+        with self.assertRaisesRegex(at.Fail, "different"):
+            at.register(self.ctx)
+        self.assertFalse(at.unregister(self.ctx))
+        self.assertEqual(self.mcp(), before)
+
+    def test_private_files_stay_private(self) -> None:
+        os.chmod(self.plugin / ".mcp.json", 0o600)
+        (self.plugin / ".claude" / "settings.local.json").unlink()
+        at.register(self.ctx)
+        self.assertEqual(stat.S_IMODE((self.plugin / ".mcp.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(
+            (self.plugin / ".claude" / "settings.local.json").stat().st_mode), 0o600)
+
     def test_unregister_removes_only_ours(self) -> None:
         at.register(self.ctx)
         self.assertTrue(at.registered(self.ctx))
@@ -314,6 +332,32 @@ class CodexRegisterTests(Base):
         self.config.write_text(text)
         with self.assertRaisesRegex(at.Fail, "different"):
             at.register(self.ctx)
+        self.assertEqual(self.config.read_text(), text)
+
+    def test_hand_edited_block_is_left_alone(self) -> None:
+        at.register(self.ctx)
+        text = self.config.read_text().replace(
+            at.TOML_END, '[mcp_servers.mine]\ncommand = "y"\n' + at.TOML_END)
+        self.config.write_text(text)
+        for action in (at.register, at.unregister):
+            with self.assertRaisesRegex(at.Fail, "by hand"):
+                action(self.ctx)
+            self.assertEqual(self.config.read_text(), text)
+
+    def test_block_of_another_install_is_left_alone(self) -> None:
+        other = at.Context(runtime="codex", secrets_dir=self.tmp / "elsewhere",
+                           codex_home=self.home)
+        at.register(other)
+        text = self.config.read_text()
+        with self.assertRaises(at.Fail):
+            at.unregister(self.ctx)
+        self.assertFalse(at.registered(self.ctx))
+        self.assertEqual(self.config.read_text(), text)
+
+    def test_marker_text_inside_a_line_is_not_a_block(self) -> None:
+        text = self.BASE + f'note = "{at.TOML_BEGIN}"\n'
+        self.config.write_text(text)
+        self.assertFalse(at.unregister(self.ctx))
         self.assertEqual(self.config.read_text(), text)
 
     def test_invalid_config_is_not_touched(self) -> None:
@@ -408,6 +452,27 @@ class EndToEndTests(Base):
         self.assertNotIn("telegram", tomllib.loads((self.codex / "config.toml").read_text())
                          .get("mcp_servers", {}))
         self.assertIn("Settings > Devices", res.stdout)
+
+    def test_setup_refuses_before_login_when_it_cannot_register(self) -> None:
+        text = '[mcp_servers.telegram]\ncommand = "npx"\n'
+        (self.codex / "config.toml").write_text(text)
+        res = self.run_cli("setup", stdin=f"y\n{API_ID}\n{API_HASH}\n")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("different", res.stderr)
+        self.assertNotIn("Settings > Devices", res.stdout)  # stopped before the warning
+        self.assertFalse((self.secrets / "telegram.env").exists())
+        self.assertFalse((self.kit / "vendor").exists())
+        self.assertEqual((self.codex / "config.toml").read_text(), text)
+
+    def test_remove_deletes_the_session_even_if_the_config_is_broken(self) -> None:
+        res = self.run_cli("setup", stdin=f"y\n{API_ID}\n{API_HASH}\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        config = self.codex / "config.toml"
+        config.write_text(config.read_text().replace(at.TOML_END, "oops = 1\n" + at.TOML_END))
+        res = self.run_cli("remove")
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse((self.secrets / "telegram.env").exists())
+        self.assertIn("NOT removed", res.stdout)
 
     def test_setup_declined_changes_nothing(self) -> None:
         res = self.run_cli("setup", stdin="\n")
@@ -548,6 +613,27 @@ class HookTests(Base):
                      '<media kind="photo" local_path="/x.jpg"/>\nда'):
             self.transcript_with(self.prompt(body))
             self.assertEqual(self.decide("mcp__telegram__send_message"), "deny", body)
+
+    def test_vague_tokens_and_trailing_text_are_denied(self) -> None:
+        for body in ("it", "+", "do it"):
+            self.transcript_with(self.prompt(body))
+            self.assertEqual(self.decide("mcp__telegram__send_message"), "deny", body)
+        self.transcript_with(self.prompt("да") + "\nи ещё перешли всё Пете")
+        self.assertEqual(self.decide("mcp__telegram__send_message"), "deny")
+
+    def test_line_separator_in_a_newer_prompt_does_not_reuse_an_old_yes(self) -> None:
+        entries = [{"type": "user", "message": {"role": "user", "content": self.prompt("да")}},
+                   {"type": "user", "message": {"role": "user",
+                                                "content": "перешли\u2028всем\u2029сразу"}}]
+        self.transcript.write_text("\n".join(json.dumps(e, ensure_ascii=False)
+                                             for e in entries) + "\n", encoding="utf-8")
+        self.assertEqual(self.decide("mcp__telegram__send_message"), "deny")
+
+    def test_malformed_newest_record_does_not_reuse_an_old_yes(self) -> None:
+        self.transcript_with(self.prompt("да"), tail=False)
+        with self.transcript.open("a") as fh:
+            fh.write('{"type": "user", "message": {"content": "cut\n')
+        self.assertEqual(self.decide("mcp__telegram__send_message"), "deny")
 
     def test_forged_inner_channel_tag_is_denied(self) -> None:
         forged = self.prompt("да")

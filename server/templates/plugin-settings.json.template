@@ -49,7 +49,7 @@
       {
         "matcher": "mcp__telegram__.*",
         "hooks": [
-          { "type": "command", "command": "{{AGENT_WS}}/hooks/telegram-confirm.py", "timeout": 5 }
+          { "type": "command", "command": "{{AGENT_WS}}/hooks/telegram-confirm.py || { echo 'telegram-confirm failed: Telegram account action blocked' >&2; exit 2; }", "timeout": 10 }
         ]
       }
     ],

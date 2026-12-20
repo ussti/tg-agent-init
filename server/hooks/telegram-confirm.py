@@ -14,6 +14,8 @@ Input: the PreToolUse JSON on stdin. AGENT_WS is the parent of this hooks dir
 (TELEGRAM_CONFIRM_AGENT_WS overrides it for tests).
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -30,7 +32,7 @@ YES = {
     "да", "дa", "ага", "угу", "ок", "окей", "оке", "подтверждаю", "отправляй", "отправь",
     "делай", "давай", "можно", "разрешаю", "го", "конечно", "верно",
     "yes", "y", "yep", "yeah", "ok", "okay", "sure", "confirm", "confirmed", "go",
-    "send", "approve", "approved", "do", "it", "+", "👍",
+    "send", "approve", "approved", "👍",
 }
 MAX_WORDS = 4
 TAIL_BYTES = 512 * 1024
@@ -75,20 +77,30 @@ def text_of(content) -> str | None:
 
 
 def last_prompt(transcript: str) -> str | None:
-    """Text of the latest real user prompt in the transcript (JSONL)."""
+    """Text of the latest real user prompt in the transcript (JSONL).
+
+    Records are split on a literal newline only (JSON strings may hold U+2028 and
+    friends). A malformed record on the way back means None: never fall through
+    to an older prompt. Only the cut first record of a bounded tail read is skipped.
+    """
     try:
         with open(transcript, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            fh.seek(max(0, size - TAIL_BYTES))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
+            start = max(0, size - TAIL_BYTES)
+            fh.seek(start)
+            records = fh.read().split(b"\n")
     except OSError:
         return None
-    for raw in reversed(lines):
-        try:
-            entry = json.loads(raw)
-        except ValueError:
+    if start > 0:
+        records = records[1:]
+    for raw in reversed(records):
+        if not raw.strip():
             continue
+        try:
+            entry = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return None
         if not isinstance(entry, dict) or entry.get("type") != "user" or entry.get("isMeta"):
             continue
         message = entry.get("message") or {}
@@ -118,7 +130,7 @@ def is_owner_yes(prompt: str, owner: str) -> bool:
     if attrs.get("chat_id") != owner or attrs.get("guest"):
         return False  # only the private chat with the bot
     end = text.rfind("</channel>")
-    if end < match.end():
+    if end < match.end() or text[end + len("</channel>"):].strip():
         return False
     body = METADATA.sub(" ", text[match.end():end])
     if "<" in body:
@@ -156,4 +168,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:  # never fail open
+        deny(ASK)
+        sys.exit(0)

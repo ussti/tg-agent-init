@@ -387,7 +387,7 @@ check "owner's Telegram account rule appended to rules.md" \
   grep -q "^## Owner's Telegram account" "$WS/core/rules.md"
 check "plugin settings: telegram-confirm PreToolUse hook" jq -e \
   '[.hooks.PreToolUse[] | select(.matcher == "mcp__telegram__.*") | .hooks[].command
-    | select(test("/hooks/telegram-confirm\\.py$"))] | length == 1' "$PLUGIN/.claude/settings.json"
+    | select(test("/hooks/telegram-confirm\\.py \\|\\| .*exit 2; }$"))] | length == 1' "$PLUGIN/.claude/settings.json"
 check "web-tool routing table in rules.md" bash -c \
   "grep -q '## Which internet tool' '$WS/core/rules.md' && \
    test \$(grep -cE '^\\| .* \\| (WebSearch|WebFetch|crawl4ai|agent-browser|perplexity-research|last30days)' '$WS/core/rules.md') -ge 6"

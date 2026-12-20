@@ -140,9 +140,14 @@ def load_toml(text: str) -> dict:
         raise ValueError(str(exc)) from None
 
 
-def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
-    """Write through a temp file in the same dir, then rename over the target."""
+def atomic_write(path: Path, text: str, mode: int | None = None) -> None:
+    """Write through a temp file in the same dir, then rename over the target.
+
+    Without an explicit mode an existing file keeps its permissions; a new one is 0600.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         os.fchmod(fd, mode)
@@ -426,25 +431,48 @@ def run_command(ctx: Context) -> tuple[str, list[str]]:
         str(Path(__file__).resolve()), "run", "--secrets-dir", str(ctx.secrets_dir)]
 
 
-def is_ours(entry: object) -> bool:
+def is_ours(entry: object, ctx: Context) -> bool:
+    """The entry runs exactly this installation's wrapper with this secrets dir."""
     if not isinstance(entry, dict):
         return False
-    args = entry.get("args") or []
-    return any(str(a).endswith("/agent-telegram") for a in args) and "run" in args
+    return entry.get("args") == run_command(ctx)[1]
+
+
+def read_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise Fail(f"{path} is not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise Fail(f"{path} is not a JSON object")
+    return data
+
+
+def check_claude(ctx: Context) -> dict:
+    """The parsed .mcp.json, or Fail when registering would clobber something."""
+    mcp_path = ctx.plugin_dir / ".mcp.json"
+    data = read_json(mcp_path)
+    servers = data.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise Fail(f"{mcp_path}: mcpServers is not an object")
+    if SERVER_NAME in servers and not is_ours(servers[SERVER_NAME], ctx):
+        raise Fail(f'{mcp_path} already has a different "{SERVER_NAME}" server; '
+                   "remove or rename it first")
+    read_json(ctx.plugin_dir / ".claude" / "settings.local.json")
+    return data
 
 
 def register_claude(ctx: Context) -> None:
     mcp_path = ctx.plugin_dir / ".mcp.json"
-    data = json.loads(mcp_path.read_text(encoding="utf-8")) if mcp_path.exists() else {}
+    data = check_claude(ctx)
     servers = data.setdefault("mcpServers", {})
-    if SERVER_NAME in servers and not is_ours(servers[SERVER_NAME]):
-        raise Fail(f'{mcp_path} already has a different "{SERVER_NAME}" server; '
-                   "remove or rename it first")
     command, args = run_command(ctx)
     servers[SERVER_NAME] = {"type": "stdio", "command": command, "args": args}
     atomic_write(mcp_path, json.dumps(data, indent=2) + "\n")
     local_path = ctx.plugin_dir / ".claude" / "settings.local.json"
-    local = json.loads(local_path.read_text(encoding="utf-8")) if local_path.exists() else {}
+    local = read_json(local_path)
     enabled = local.setdefault("enabledMcpjsonServers", [])
     if SERVER_NAME not in enabled:
         enabled.append(SERVER_NAME)
@@ -458,17 +486,17 @@ def unregister_claude(ctx: Context) -> bool:
     mcp_path = ctx.plugin_dir / ".mcp.json"
     changed = False
     if mcp_path.exists():
-        data = json.loads(mcp_path.read_text(encoding="utf-8"))
+        data = read_json(mcp_path)
         servers = data.get("mcpServers", {})
-        if is_ours(servers.get(SERVER_NAME)):
+        if isinstance(servers, dict) and is_ours(servers.get(SERVER_NAME), ctx):
             del servers[SERVER_NAME]
             atomic_write(mcp_path, json.dumps(data, indent=2) + "\n")
             changed = True
     local_path = ctx.plugin_dir / ".claude" / "settings.local.json"
     if changed and local_path.exists():
-        local = json.loads(local_path.read_text(encoding="utf-8"))
+        local = read_json(local_path)
         enabled = local.get("enabledMcpjsonServers", [])
-        if SERVER_NAME in enabled:
+        if isinstance(enabled, list) and SERVER_NAME in enabled:
             enabled.remove(SERVER_NAME)
             atomic_write(local_path, json.dumps(local, indent=2) + "\n")
     return changed
@@ -478,8 +506,8 @@ def registered_claude(ctx: Context) -> bool:
     mcp_path = ctx.plugin_dir / ".mcp.json"
     if not mcp_path.exists():
         return False
-    return is_ours(json.loads(mcp_path.read_text(encoding="utf-8")).get("mcpServers", {})
-                   .get(SERVER_NAME))
+    servers = read_json(mcp_path).get("mcpServers", {})
+    return isinstance(servers, dict) and is_ours(servers.get(SERVER_NAME), ctx)
 
 
 def toml_str(value: str) -> str:
@@ -503,18 +531,42 @@ def codex_block(ctx: Context) -> str:
     return "\n".join(lines) + "\n"
 
 
-def split_block(text: str) -> tuple[str, bool]:
-    """Config text without our managed block, and whether the block was there."""
-    start = text.find(TOML_BEGIN)
-    if start < 0:
+BLOCK_KEYS = {"command", "args", "startup_timeout_sec", "default_tools_approval_mode", "tools"}
+
+
+def block_is_ours(server: object, ctx: Context) -> bool:
+    """Only keys this script writes, every tool table only an approval_mode."""
+    if not is_ours(server, ctx) or not set(server) <= BLOCK_KEYS:
+        return False
+    tools = server.get("tools", {})
+    return isinstance(tools, dict) and all(
+        isinstance(v, dict) and set(v) == {"approval_mode"} for v in tools.values())
+
+
+def split_block(text: str, ctx: Context) -> tuple[str, bool]:
+    """Config text without our managed block, and whether the block was there.
+
+    The markers must be whole lines, and the block between them must hold only our
+    own server (this wrapper, this secrets dir); anything else is left to the owner.
+    """
+    lines = text.splitlines(keepends=True)
+    begins = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == TOML_BEGIN]
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == TOML_END]
+    if not begins and not ends:
         return text, False
-    end = text.find(TOML_END, start)
-    if end < 0:
-        raise Fail("config.toml has an unfinished agent-telegram block; fix it by hand")
-    end += len(TOML_END)
-    if text[end:end + 1] == "\n":
-        end += 1
-    return text[:start] + text[end:], True
+    if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:
+        raise Fail("config.toml has a broken agent-telegram block; fix it by hand")
+    start, end = begins[0], ends[0]
+    try:
+        block = load_toml("".join(lines[start + 1:end]))
+    except ValueError as exc:
+        raise Fail(f"config.toml: the agent-telegram block is not valid TOML: {exc}") from None
+    servers = block.get("mcp_servers")
+    if (set(block) != {"mcp_servers"} or not isinstance(servers, dict)
+            or set(servers) != {SERVER_NAME} or not block_is_ours(servers[SERVER_NAME], ctx)):
+        raise Fail("config.toml: the agent-telegram block was edited by hand or belongs "
+                   "to another install; fix it by hand")
+    return "".join(lines[:start] + lines[end + 1:]), True
 
 
 def codex_config(ctx: Context) -> Path:
@@ -531,17 +583,23 @@ def write_codex(ctx: Context, text: str) -> None:
     atomic_write(path, text, mode)
 
 
-def register_codex(ctx: Context) -> None:
+def check_codex(ctx: Context) -> str:
+    """config.toml without our block, or Fail when registering would clobber something."""
     path = codex_config(ctx)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    rest, _ = split_block(text)
+    rest, _ = split_block(text, ctx)
     try:
         existing = load_toml(rest)
     except ValueError as exc:
         raise Fail(f"{path} is not valid TOML: {exc}") from None
-    if SERVER_NAME in existing.get("mcp_servers", {}):
+    if SERVER_NAME in (existing.get("mcp_servers") or {}):
         raise Fail(f'{path} already has a different [mcp_servers.{SERVER_NAME}]; '
                    "remove or rename it first")
+    return rest
+
+
+def register_codex(ctx: Context) -> None:
+    rest = check_codex(ctx)
     if rest and not rest.endswith("\n"):
         rest += "\n"
     new = rest + ("\n" if rest.strip() else "") + codex_block(ctx)
@@ -552,7 +610,7 @@ def unregister_codex(ctx: Context) -> bool:
     path = codex_config(ctx)
     if not path.exists():
         return False
-    rest, found = split_block(path.read_text(encoding="utf-8"))
+    rest, found = split_block(path.read_text(encoding="utf-8"), ctx)
     if found:
         write_codex(ctx, rest.rstrip("\n") + "\n" if rest.strip() else "")
     return found
@@ -560,7 +618,17 @@ def unregister_codex(ctx: Context) -> bool:
 
 def registered_codex(ctx: Context) -> bool:
     path = codex_config(ctx)
-    return path.exists() and TOML_BEGIN in path.read_text(encoding="utf-8")
+    if not path.exists():
+        return False
+    try:
+        return split_block(path.read_text(encoding="utf-8"), ctx)[1]
+    except Fail:
+        return False
+
+
+def check_register(ctx: Context) -> None:
+    """Fail now, before any login, if registering would not go through."""
+    (check_claude if ctx.runtime == "claude" else check_codex)(ctx)
 
 
 def register(ctx: Context) -> None:
@@ -636,6 +704,7 @@ def cmd_setup(ctx: Context) -> int:
         print("Telegram account already connected; MCP entry refreshed. "
               "To connect another account: agent-telegram remove, then setup.")
         return 0
+    check_register(ctx)
     print(WARNING)
     if ask("Continue? [y/N] ").lower() not in ("y", "yes"):
         print("skipped")
@@ -661,7 +730,13 @@ def cmd_setup(ctx: Context) -> int:
     session = login(ctx, version, api_id, api_hash)
     save_session(ctx.session_path, {"TELEGRAM_API_ID": api_id, "TELEGRAM_API_HASH": api_hash,
                                     "TELEGRAM_SESSION_STRING": session})
-    register(ctx)
+    try:
+        register(ctx)
+    except BaseException:
+        ctx.session_path.unlink(missing_ok=True)
+        print("Could not register the server; the new session was deleted. Also end it in "
+              "Telegram > Settings > Devices.", file=sys.stderr)
+        raise
     print("Telegram account connected.")
     if ctx.restart_hint:
         print(f"Restart the agent to load it: {ctx.restart_hint}")
@@ -690,15 +765,19 @@ def cmd_status(ctx: Context) -> int:
 
 
 def cmd_remove(ctx: Context) -> int:
-    removed = unregister(ctx)
     had = ctx.session_path.exists()
-    ctx.session_path.unlink(missing_ok=True)
-    print(f"MCP entry {'removed' if removed else 'was not there'}; "
-          f"session file {'deleted' if had else 'was not there'}.")
+    ctx.session_path.unlink(missing_ok=True)  # the credential goes first, whatever else fails
+    error = None
+    try:
+        removed = unregister(ctx)
+    except Fail as exc:
+        removed, error = False, exc
+    entry = f"NOT removed ({error})" if error else ("removed" if removed else "was not there")
+    print(f"MCP entry {entry}; session file {'deleted' if had else 'was not there'}.")
     print("Also end the session in Telegram > Settings > Devices.")
-    if ctx.restart_hint and removed:
+    if ctx.restart_hint and (removed or had):
         print(f"Restart the agent: {ctx.restart_hint}")
-    return 0
+    return 1 if error else 0
 
 
 def cmd_upgrade(force: bool) -> int:
