@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""agent-telegram -- connect the owner's personal Telegram account to the agent.
+
+Installs chigwell/telegram-mcp at the commit pinned in kit/versions.env (clean
+checkout, its own venv, hash-locked dependencies from upstream uv.lock), logs in
+with phone + code (+ 2FA password) and registers a stdio MCP server "telegram"
+for the agent runtime. The session lives in telegram.env in the agent's secrets
+dir (mode 600); it never goes to stdout, argv or logs.
+
+Usage:
+    agent-telegram setup      warn, install, log in, register (interactive)
+    agent-telegram status     what is set up (never shows values)
+    agent-telegram remove     unregister and delete the session file
+    agent-telegram upgrade    install the pinned version if Telegram is set up
+    agent-telegram register   (re)write the MCP entry for an existing session
+    agent-telegram run        start the MCP server (called by the agent runtime)
+
+Context: on a tg-agent-init agent everything comes from <AGENT_WS>/agent.conf.
+Otherwise pass --runtime codex --codex-home DIR --secrets-dir DIR.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import getpass
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parent.parent
+SERVER_NAME = "telegram"
+SESSION_FILE = "telegram.env"
+KEYS = ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_SESSION_STRING")
+VALUE_RE = {
+    "TELEGRAM_API_ID": re.compile(r"^[0-9]{1,12}$"),
+    "TELEGRAM_API_HASH": re.compile(r"^[0-9a-f]{32}$"),
+    "TELEGRAM_SESSION_STRING": re.compile(r"^[A-Za-z0-9_=+/-]{20,4096}$"),
+}
+LINE = re.compile(r'^([A-Z][A-Z0-9_]*)="([^"\\$`]*)"$')
+SHA = re.compile(r"^[0-9a-f]{40}$")
+MIN_PYTHON = (3, 11)
+ROOT_PACKAGE = "telegram-mcp"
+# Not read-only by annotation, yet harmless: local files, read receipts, typing.
+FREE_TOOLS = (
+    "download_media", "download_story", "export_chat_history", "mark_as_read",
+    "mark_messages_read", "mark_topic_as_read", "send_typing",
+)
+TOML_BEGIN = "# agent-telegram:begin -- managed by agent-telegram, do not edit"
+TOML_END = "# agent-telegram:end"
+APPS_URL = "https://my.telegram.org/apps"
+LOG_PATH = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") \
+    / "agent-kit" / "telegram.log"
+
+
+class Fail(Exception):
+    """A user-facing error: printed as one line, exit code 1."""
+
+
+# ---------------------------------------------------------------- context
+
+@dataclass
+class Context:
+    runtime: str          # "claude" or "codex"
+    secrets_dir: Path
+    plugin_dir: Path | None = None
+    codex_home: Path | None = None
+    restart_hint: str = ""
+
+    @property
+    def session_path(self) -> Path:
+        return self.secrets_dir / SESSION_FILE
+
+
+def read_conf(path: Path) -> dict[str, str]:
+    """Plain KEY="value" lines of agent.conf."""
+    out: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        match = re.match(r'^([A-Z][A-Z0-9_]*)="(.*)"$', raw.strip())
+        if match:
+            out[match[1]] = match[2]
+    return out
+
+
+def resolve_context(args: argparse.Namespace) -> Context:
+    """Runtime and paths from flags, else from the agent.conf next to the kit."""
+    runtime = args.runtime
+    conf_path = KIT.parent / "agent.conf"
+    conf = read_conf(conf_path) if conf_path.is_file() else {}
+    if runtime is None:
+        runtime = "codex" if args.codex_home else "claude"
+    secrets = args.secrets_dir or os.environ.get("AGENT_TELEGRAM_SECRETS_DIR") \
+        or conf.get("SECRETS_DIR") or os.environ.get("SECRETS_DIR")
+    if not secrets:
+        raise Fail("no secrets dir: pass --secrets-dir DIR")
+    ctx = Context(runtime=runtime, secrets_dir=Path(secrets), restart_hint=args.restart_hint or "")
+    if runtime == "claude":
+        plugin = args.plugin_dir or conf.get("PLUGIN_DIR")
+        if not plugin:
+            raise Fail(f"no plugin dir: pass --plugin-dir DIR (or run from an agent with {conf_path})")
+        ctx.plugin_dir = Path(plugin)
+        if not ctx.restart_hint and conf.get("PLUGIN_SESSION_NAME"):
+            ctx.restart_hint = (f"tmux kill-session -t {conf['PLUGIN_SESSION_NAME']}"
+                                " (the service starts the agent again)")
+    elif runtime == "codex":
+        home = args.codex_home or os.environ.get("CODEX_HOME")
+        if not home:
+            raise Fail("no Codex home: pass --codex-home DIR")
+        ctx.codex_home = Path(home)
+    else:
+        raise Fail(f"unknown runtime {runtime!r}")
+    return ctx
+
+
+# ---------------------------------------------------------------- small file helpers
+
+TOML_TO_JSON = "import json, sys, tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))"
+
+
+def load_toml(text: str) -> dict:
+    """Parse TOML; on Python < 3.11 through a newer interpreter found on the box."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        result = subprocess.run([find_python(), "-c", TOML_TO_JSON], input=text,
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            raise ValueError((result.stderr.strip().splitlines() or ["invalid TOML"])[-1])
+        return json.loads(result.stdout)
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(str(exc)) from None
+
+
+def atomic_write(path: Path, text: str, mode: int | None = None) -> None:
+    """Write through a temp file in the same dir, then rename over the target.
+
+    Without an explicit mode an existing file keeps its permissions; a new one is 0600.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def pin(key: str) -> str:
+    """One KEY=VALUE pin from kit/versions.env (data, never sourced)."""
+    path = KIT / "versions.env"
+    if path.is_file():
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if line.startswith(f"{key}="):
+                return line.split("=", 1)[1].strip()
+    return ""
+
+
+# ---------------------------------------------------------------- session file
+
+def check_private_file(path: Path) -> None:
+    """A regular file owned by us, no group/other bits, in a dir only we can enter."""
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise Fail(f"{path} is not a regular file")
+    if st.st_uid != os.geteuid():
+        raise Fail(f"{path} is not owned by this user")
+    if st.st_mode & 0o077:
+        raise Fail(f"{path} is readable by others; run: chmod 600 {path}")
+    dst = os.stat(path.parent)
+    if dst.st_mode & 0o077:
+        raise Fail(f"{path.parent} is open to others; run: chmod 700 {path.parent}")
+
+
+def load_session(path: Path) -> dict[str, str]:
+    """Exactly the three keys, strict format; values are never echoed in errors."""
+    check_private_file(path)
+    values: dict[str, str] = {}
+    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        match = LINE.match(raw.strip())
+        if not match or match[1] not in KEYS or match[1] in values:
+            raise Fail(f"{path}: unexpected line {n}")
+        if not VALUE_RE[match[1]].match(match[2]):
+            raise Fail(f"{path}: bad value for {match[1]}")
+        values[match[1]] = match[2]
+    missing = [k for k in KEYS if k not in values]
+    if missing:
+        raise Fail(f"{path}: missing {', '.join(missing)}")
+    return values
+
+
+def save_session(path: Path, values: dict[str, str]) -> None:
+    for key in KEYS:
+        if not VALUE_RE[key].match(values.get(key, "")):
+            raise Fail(f"bad value for {key}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    atomic_write(path, "".join(f'{k}="{values[k]}"\n' for k in KEYS), 0o600)
+
+
+# ---------------------------------------------------------------- dependency lock
+
+def _deps(entry: dict, extras: frozenset[str]) -> list[dict]:
+    deps = list(entry.get("dependencies", []))
+    for extra in sorted(extras):
+        deps.extend(entry.get("optional-dependencies", {}).get(extra, []))
+    return deps
+
+
+def lock_requirements(lock: dict, root: str = ROOT_PACKAGE) -> list[str]:
+    """Hash-pinned requirement lines for the root package's main dependencies.
+
+    Walks the uv.lock graph from the root (optional extras of the root are left
+    out); a package's marker is the OR over every path of the AND of the edge
+    markers on it. Each line carries every wheel and sdist hash uv recorded.
+    """
+    by_name: dict[str, list[dict]] = {}
+    for entry in lock.get("package", []):
+        by_name.setdefault(entry["name"], []).append(entry)
+    roots = by_name.get(root, [])
+    if len(roots) != 1:
+        raise Fail(f"uv.lock: expected one {root} package")
+
+    def target(dep: dict) -> dict:
+        cands = by_name.get(dep["name"], [])
+        if "version" in dep:
+            cands = [c for c in cands if c.get("version") == dep["version"]]
+        if len(cands) != 1:
+            raise Fail(f"uv.lock: cannot pick a version of {dep['name']}")
+        return cands[0]
+
+    paths: dict[tuple[str, str], set[frozenset[str]]] = {}
+    seen: set[tuple[str, str, frozenset[str], frozenset[str]]] = set()
+    queue: list[tuple[dict, frozenset[str], frozenset[str]]] = [(roots[0], frozenset(), frozenset())]
+    while queue:
+        entry, conj, extras = queue.pop()
+        for dep in _deps(entry, extras):
+            node = target(dep)
+            key = (node["name"], node["version"])
+            new_conj = conj | {dep["marker"]} if dep.get("marker") else conj
+            new_extras = frozenset(dep.get("extra", []))
+            if frozenset() in paths.get(key, set()) and new_conj:
+                new_conj = frozenset()  # already unconditional; keep walking for extras only
+            state = (key[0], key[1], new_conj, new_extras)
+            if state in seen:
+                continue
+            seen.add(state)
+            paths.setdefault(key, set()).add(new_conj)
+            queue.append((node, new_conj, new_extras))
+
+    lines = []
+    for (name, version), conjs in sorted(paths.items()):
+        node = target({"name": name, "version": version})
+        hashes = [w["hash"] for w in node.get("wheels", [])]
+        if node.get("sdist", {}).get("hash"):
+            hashes.append(node["sdist"]["hash"])
+        if not hashes or not all(h.startswith("sha256:") for h in hashes):
+            raise Fail(f"uv.lock: no sha256 hashes for {name}")
+        line = f"{name}=={version}"
+        if frozenset() not in conjs:
+            ors = [" and ".join(f"({m})" for m in sorted(c)) for c in sorted(conjs, key=sorted)]
+            line += " ; " + " or ".join(f"({o})" for o in ors)
+        line += "".join(f" --hash={h}" for h in sorted(set(hashes)))
+        lines.append(line)
+    return lines
+
+
+def readonly_tools(src: Path) -> tuple[list[str], list[str]]:
+    """(all tools, read-only tools) from the @mcp.tool(...) decorators of the checkout."""
+    every: set[str] = set()
+    readonly: set[str] = set()
+    for path in sorted((src / "telegram_mcp").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for deco in node.decorator_list:
+                call = deco if isinstance(deco, ast.Call) else None
+                func = call.func if call else deco
+                if not (isinstance(func, ast.Attribute) and func.attr == "tool"):
+                    continue
+                name = node.name
+                is_ro = False
+                for kw in call.keywords if call else []:
+                    if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                        name = str(kw.value.value)
+                    if kw.arg == "annotations" and isinstance(kw.value, ast.Call):
+                        for akw in kw.value.keywords:
+                            if akw.arg == "readOnlyHint" and isinstance(akw.value, ast.Constant):
+                                is_ro = akw.value.value is True
+                every.add(name)
+                if is_ro:
+                    readonly.add(name)
+    return sorted(every), sorted(readonly)
+
+
+# ---------------------------------------------------------------- install
+
+def find_python() -> str:
+    """An interpreter >= 3.11 with venv; AGENT_TELEGRAM_PYTHON overrides."""
+    override = os.environ.get("AGENT_TELEGRAM_PYTHON")
+    names = [override] if override else ["python3.13", "python3.12", "python3.11", "python3"]
+    probe = "import sys, venv; sys.exit(0 if sys.version_info >= (3, 11) else 3)"
+    old = False
+    for name in names:
+        exe = shutil.which(name) if name and "/" not in name else name
+        if not exe:
+            continue
+        rc = subprocess.run([exe, "-c", probe], capture_output=True).returncode
+        if rc == 0:
+            return exe
+        old = old or rc == 3
+    hint = "as root: apt install python3.12 python3.12-venv (Ubuntu 24.04 ships 3.12)"
+    if old:
+        raise Fail(f"telegram-mcp needs Python 3.11 or newer; {hint}")
+    raise Fail(f"no Python with the venv module; {hint}")
+
+
+def log_run(cmd: list[str], **kw) -> None:
+    """Run quietly, output appended to the log; raise Fail with the log path on error."""
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG_PATH, "a", encoding="utf-8") as log:
+        log.write(f"== {' '.join(cmd)}\n")
+        log.flush()
+        rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kw).returncode
+        log.write(f"== exit {rc}\n")
+    if rc != 0:
+        raise Fail(f"{Path(cmd[0]).name} {cmd[1] if len(cmd) > 1 else ''} failed; details: {LOG_PATH}")
+
+
+def vendor_root() -> Path:
+    return KIT / "vendor" / "telegram-mcp"
+
+
+def current_dir() -> Path | None:
+    link = vendor_root() / "current"
+    if not link.is_symlink():
+        return None
+    target = link.resolve()
+    return target if (target / ".complete").is_file() else None
+
+
+def build_version(repo: str, commit: str, dest: Path) -> None:
+    """Clean pinned checkout + venv + hash-locked deps into dest (a fresh dir)."""
+    python = find_python()
+    src = dest / "src"
+    log_run(["git", "clone", "--quiet", "--no-checkout", repo, str(src)])
+    log_run(["git", "-C", str(src), "-c", "advice.detachedHead=false", "checkout", "--quiet", commit])
+    head = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True,
+                          text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(src), "status", "--porcelain"], capture_output=True,
+                           text=True).stdout.strip()
+    if head != commit or dirty:
+        raise Fail("telegram-mcp checkout is not the clean pinned commit")
+    shutil.rmtree(src / ".git")
+    try:
+        lock = lock_requirements(load_toml((src / "uv.lock").read_text(encoding="utf-8")))
+    except ValueError as exc:
+        raise Fail(f"cannot read uv.lock: {exc}") from None
+    (dest / "requirements.lock").write_text("\n".join(lock) + "\n", encoding="utf-8")
+    venv = dest / ".venv"
+    if lock:
+        log_run([python, "-m", "venv", str(venv)])
+        pip = [str(venv / "bin" / "python"), "-m", "pip", "--disable-pip-version-check"]
+        log_run([*pip, "install", "--no-input", "--require-hashes", "--no-deps",
+                 "-r", str(dest / "requirements.lock")])
+        log_run([*pip, "check"])
+    else:
+        log_run([python, "-m", "venv", "--without-pip", str(venv)])
+    every, readonly = readonly_tools(src)
+    if not every:
+        raise Fail("no tools found in the telegram-mcp checkout")
+    (dest / "tools.txt").write_text("\n".join(every) + "\n", encoding="utf-8")
+    (dest / "readonly-tools.txt").write_text("\n".join(readonly) + "\n", encoding="utf-8")
+    atomic_write(dest / "empty.env", "", 0o600)
+    (dest / ".complete").write_text(commit + "\n", encoding="utf-8")
+
+
+def install_pinned() -> Path:
+    """Make vendor/telegram-mcp/current the pinned commit; keep one previous version."""
+    repo, commit = pin("TELEGRAM_MCP_REPO"), pin("TELEGRAM_MCP_COMMIT")
+    if not repo or not SHA.match(commit):
+        raise Fail(f"no valid TELEGRAM_MCP_REPO/COMMIT in {KIT / 'versions.env'}")
+    root = vendor_root()
+    root.mkdir(parents=True, exist_ok=True)
+    dest = root / commit
+    previous = current_dir()
+    if not (dest / ".complete").is_file():
+        print("installing telegram-mcp (a minute or two)...")
+        if dest.exists():
+            shutil.rmtree(dest)  # an unfinished earlier attempt
+        tmp = Path(tempfile.mkdtemp(dir=root, prefix=".build-"))
+        try:
+            build_version(repo, commit, tmp)
+            os.rename(tmp, dest)
+        finally:
+            if tmp.exists():
+                shutil.rmtree(tmp)
+    link_tmp = root / ".current.new"
+    link_tmp.unlink(missing_ok=True)
+    os.symlink(commit, link_tmp)
+    os.replace(link_tmp, root / "current")
+    keep = {commit, ".current.new", "current"} | ({previous.name} if previous else set())
+    for child in root.iterdir():
+        if child.name not in keep and (child.is_dir() and not child.is_symlink()):
+            shutil.rmtree(child)
+    return dest
+
+
+# ---------------------------------------------------------------- registration
+
+def run_command(ctx: Context) -> tuple[str, list[str]]:
+    """How the runtime starts the server: this file by absolute path, no secrets."""
+    return sys.executable or "/usr/bin/python3", [
+        str(Path(__file__).resolve()), "run", "--secrets-dir", str(ctx.secrets_dir)]
+
+
+def is_ours(entry: object, ctx: Context) -> bool:
+    """The entry runs exactly this installation's wrapper with this secrets dir."""
+    if not isinstance(entry, dict):
+        return False
+    return entry.get("args") == run_command(ctx)[1]
+
+
+def read_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise Fail(f"{path} is not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise Fail(f"{path} is not a JSON object")
+    return data
+
+
+def check_claude(ctx: Context) -> dict:
+    """The parsed .mcp.json, or Fail when registering would clobber something."""
+    mcp_path = ctx.plugin_dir / ".mcp.json"
+    data = read_json(mcp_path)
+    servers = data.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise Fail(f"{mcp_path}: mcpServers is not an object")
+    if SERVER_NAME in servers and not is_ours(servers[SERVER_NAME], ctx):
+        raise Fail(f'{mcp_path} already has a different "{SERVER_NAME}" server; '
+                   "remove or rename it first")
+    read_json(ctx.plugin_dir / ".claude" / "settings.local.json")
+    return data
+
+
+def register_claude(ctx: Context) -> None:
+    mcp_path = ctx.plugin_dir / ".mcp.json"
+    data = check_claude(ctx)
+    servers = data.setdefault("mcpServers", {})
+    command, args = run_command(ctx)
+    servers[SERVER_NAME] = {"type": "stdio", "command": command, "args": args}
+    atomic_write(mcp_path, json.dumps(data, indent=2) + "\n")
+    local_path = ctx.plugin_dir / ".claude" / "settings.local.json"
+    local = read_json(local_path)
+    enabled = local.setdefault("enabledMcpjsonServers", [])
+    if SERVER_NAME not in enabled:
+        enabled.append(SERVER_NAME)
+    disabled = local.get("disabledMcpjsonServers")
+    if isinstance(disabled, list) and SERVER_NAME in disabled:
+        disabled.remove(SERVER_NAME)
+    atomic_write(local_path, json.dumps(local, indent=2) + "\n")
+
+
+def unregister_claude(ctx: Context) -> bool:
+    mcp_path = ctx.plugin_dir / ".mcp.json"
+    changed = False
+    if mcp_path.exists():
+        data = read_json(mcp_path)
+        servers = data.get("mcpServers", {})
+        if isinstance(servers, dict) and is_ours(servers.get(SERVER_NAME), ctx):
+            del servers[SERVER_NAME]
+            atomic_write(mcp_path, json.dumps(data, indent=2) + "\n")
+            changed = True
+    local_path = ctx.plugin_dir / ".claude" / "settings.local.json"
+    if changed and local_path.exists():
+        local = read_json(local_path)
+        enabled = local.get("enabledMcpjsonServers", [])
+        if isinstance(enabled, list) and SERVER_NAME in enabled:
+            enabled.remove(SERVER_NAME)
+            atomic_write(local_path, json.dumps(local, indent=2) + "\n")
+    return changed
+
+
+def registered_claude(ctx: Context) -> bool:
+    mcp_path = ctx.plugin_dir / ".mcp.json"
+    if not mcp_path.exists():
+        return False
+    servers = read_json(mcp_path).get("mcpServers", {})
+    return isinstance(servers, dict) and is_ours(servers.get(SERVER_NAME), ctx)
+
+
+def toml_str(value: str) -> str:
+    return json.dumps(value)  # a JSON string is a valid TOML basic string for these paths
+
+
+def codex_block(ctx: Context) -> str:
+    command, args = run_command(ctx)
+    lines = [
+        TOML_BEGIN,
+        f"[mcp_servers.{SERVER_NAME}]",
+        f"command = {toml_str(command)}",
+        "args = [" + ", ".join(toml_str(a) for a in args) + "]",
+        "startup_timeout_sec = 60",
+        '# every tool without readOnlyHint asks the owner first (when approvals are on)',
+        'default_tools_approval_mode = "writes"',
+    ]
+    for tool in FREE_TOOLS:
+        lines += ["", f"[mcp_servers.{SERVER_NAME}.tools.{tool}]", 'approval_mode = "approve"']
+    lines.append(TOML_END)
+    return "\n".join(lines) + "\n"
+
+
+BLOCK_KEYS = {"command", "args", "startup_timeout_sec", "default_tools_approval_mode", "tools"}
+
+
+def block_is_ours(server: object, ctx: Context) -> bool:
+    """Only keys this script writes, every tool table only an approval_mode."""
+    if not is_ours(server, ctx) or not set(server) <= BLOCK_KEYS:
+        return False
+    tools = server.get("tools", {})
+    return isinstance(tools, dict) and all(
+        isinstance(v, dict) and set(v) == {"approval_mode"} for v in tools.values())
+
+
+def split_block(text: str, ctx: Context) -> tuple[str, bool]:
+    """Config text without our managed block, and whether the block was there.
+
+    The markers must be whole lines, and the block between them must hold only our
+    own server (this wrapper, this secrets dir); anything else is left to the owner.
+    """
+    lines = text.splitlines(keepends=True)
+    begins = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == TOML_BEGIN]
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == TOML_END]
+    if not begins and not ends:
+        return text, False
+    if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:
+        raise Fail("config.toml has a broken agent-telegram block; fix it by hand")
+    start, end = begins[0], ends[0]
+    try:
+        block = load_toml("".join(lines[start + 1:end]))
+    except ValueError as exc:
+        raise Fail(f"config.toml: the agent-telegram block is not valid TOML: {exc}") from None
+    servers = block.get("mcp_servers")
+    if (set(block) != {"mcp_servers"} or not isinstance(servers, dict)
+            or set(servers) != {SERVER_NAME} or not block_is_ours(servers[SERVER_NAME], ctx)):
+        raise Fail("config.toml: the agent-telegram block was edited by hand or belongs "
+                   "to another install; fix it by hand")
+    return "".join(lines[:start] + lines[end + 1:]), True
+
+
+def codex_config(ctx: Context) -> Path:
+    return ctx.codex_home / "config.toml"
+
+
+def write_codex(ctx: Context, text: str) -> None:
+    try:
+        load_toml(text)
+    except ValueError as exc:
+        raise Fail(f"refusing to write an invalid config.toml: {exc}") from None
+    path = codex_config(ctx)
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    atomic_write(path, text, mode)
+
+
+def check_codex(ctx: Context) -> str:
+    """config.toml without our block, or Fail when registering would clobber something."""
+    path = codex_config(ctx)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    rest, _ = split_block(text, ctx)
+    try:
+        existing = load_toml(rest)
+    except ValueError as exc:
+        raise Fail(f"{path} is not valid TOML: {exc}") from None
+    if SERVER_NAME in (existing.get("mcp_servers") or {}):
+        raise Fail(f'{path} already has a different [mcp_servers.{SERVER_NAME}]; '
+                   "remove or rename it first")
+    return rest
+
+
+def register_codex(ctx: Context) -> None:
+    rest = check_codex(ctx)
+    if rest and not rest.endswith("\n"):
+        rest += "\n"
+    new = rest + ("\n" if rest.strip() else "") + codex_block(ctx)
+    write_codex(ctx, new)
+
+
+def unregister_codex(ctx: Context) -> bool:
+    path = codex_config(ctx)
+    if not path.exists():
+        return False
+    rest, found = split_block(path.read_text(encoding="utf-8"), ctx)
+    if found:
+        write_codex(ctx, rest.rstrip("\n") + "\n" if rest.strip() else "")
+    return found
+
+
+def registered_codex(ctx: Context) -> bool:
+    path = codex_config(ctx)
+    if not path.exists():
+        return False
+    try:
+        return split_block(path.read_text(encoding="utf-8"), ctx)[1]
+    except Fail:
+        return False
+
+
+def check_register(ctx: Context) -> None:
+    """Fail now, before any login, if registering would not go through."""
+    (check_claude if ctx.runtime == "claude" else check_codex)(ctx)
+
+
+def register(ctx: Context) -> None:
+    (register_claude if ctx.runtime == "claude" else register_codex)(ctx)
+
+
+def unregister(ctx: Context) -> bool:
+    return (unregister_claude if ctx.runtime == "claude" else unregister_codex)(ctx)
+
+
+def registered(ctx: Context) -> bool:
+    return (registered_claude if ctx.runtime == "claude" else registered_codex)(ctx)
+
+
+# ---------------------------------------------------------------- login
+
+def minimal_env(extra: dict[str, str]) -> dict[str, str]:
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", str(Path.home())),
+        "LANG": "C.UTF-8",
+        "PYTHONNOUSERSITE": "1",
+    }
+    env.update(extra)
+    return env
+
+
+def login(ctx: Context, version: Path, api_id: str, api_hash: str) -> str:
+    """Run the login helper; the session string comes back through a 600 file."""
+    fd, out = tempfile.mkstemp(dir=ctx.secrets_dir, prefix=".telegram-login.")
+    os.close(fd)
+    os.chmod(out, 0o600)
+    try:
+        env = minimal_env({"TELEGRAM_API_ID": api_id, "TELEGRAM_API_HASH": api_hash,
+                           "TELEGRAM_LOGIN_OUT": out})
+        test_login = os.environ.get("AGENT_TELEGRAM_TEST_LOGIN")
+        cmd = [test_login] if test_login else [
+            str(version / ".venv" / "bin" / "python"), str(KIT / "bin" / "telegram-login.py")]
+        if subprocess.run(cmd, env=env).returncode != 0:
+            raise Fail("Telegram login did not finish; run agent-telegram setup again")
+        session = Path(out).read_text(encoding="utf-8").strip()
+    finally:
+        Path(out).unlink(missing_ok=True)
+    if not VALUE_RE["TELEGRAM_SESSION_STRING"].match(session):
+        raise Fail("the login helper returned no usable session")
+    return session
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        raise Fail("stopped: no input") from None
+
+
+# ---------------------------------------------------------------- commands
+
+WARNING = """\
+This connects YOUR personal Telegram account to the agent.
+  - The agent can read all your chats and send messages as you.
+  - Messages other people send you can try to steer the agent. It asks you in
+    chat and waits for your explicit yes before it sends, forwards, edits,
+    deletes, joins, leaves or changes contacts.
+  - Revoke at any time: Telegram > Settings > Devices, or `agent-telegram remove`.
+"""
+
+
+def cmd_setup(ctx: Context) -> int:
+    if ctx.session_path.exists():
+        load_session(ctx.session_path)
+        install_pinned()
+        register(ctx)
+        print("Telegram account already connected; MCP entry refreshed. "
+              "To connect another account: agent-telegram remove, then setup.")
+        return 0
+    check_register(ctx)
+    print(WARNING)
+    if ask("Continue? [y/N] ").lower() not in ("y", "yes"):
+        print("skipped")
+        return 0
+    find_python()
+    version = install_pinned()
+    print(f"\nCreate an app at {APPS_URL} (log in, «API development tools», any name)"
+          " and copy api_id and api_hash.")
+    api_id = ask("api_id: ")
+    if not VALUE_RE["TELEGRAM_API_ID"].match(api_id):
+        raise Fail("api_id is a number")
+    if sys.stdin.isatty():
+        try:
+            api_hash = getpass.getpass("api_hash (hidden): ").strip()
+        except EOFError:
+            raise Fail("stopped: no input") from None
+    else:
+        api_hash = ask("api_hash: ")
+    if not VALUE_RE["TELEGRAM_API_HASH"].match(api_hash):
+        raise Fail("api_hash is 32 hex characters")
+    ctx.secrets_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(ctx.secrets_dir, 0o700)
+    session = login(ctx, version, api_id, api_hash)
+    save_session(ctx.session_path, {"TELEGRAM_API_ID": api_id, "TELEGRAM_API_HASH": api_hash,
+                                    "TELEGRAM_SESSION_STRING": session})
+    try:
+        register(ctx)
+    except BaseException:
+        ctx.session_path.unlink(missing_ok=True)
+        print("Could not register the server; the new session was deleted. Also end it in "
+              "Telegram > Settings > Devices.", file=sys.stderr)
+        raise
+    print("Telegram account connected.")
+    if ctx.restart_hint:
+        print(f"Restart the agent to load it: {ctx.restart_hint}")
+    return 0
+
+
+def cmd_status(ctx: Context) -> int:
+    cur = current_dir()
+    want = pin("TELEGRAM_MCP_COMMIT")
+    if ctx.session_path.exists():
+        try:
+            load_session(ctx.session_path)
+            session = "connected"
+        except Fail as exc:
+            session = f"broken ({exc})"
+    else:
+        session = "not connected"
+    print(f"account:  {session}")
+    print(f"server:   {'registered' if registered(ctx) else 'not registered'} ({ctx.runtime})")
+    if cur is None:
+        print("install:  none")
+    else:
+        note = "" if cur.name == want else f" (pinned: {want[:12]}; run agent-telegram upgrade)"
+        print(f"install:  {cur.name[:12]}{note}")
+    return 0 if session == "connected" and cur is not None and registered(ctx) else 1
+
+
+def cmd_remove(ctx: Context) -> int:
+    had = ctx.session_path.exists()
+    ctx.session_path.unlink(missing_ok=True)  # the credential goes first, whatever else fails
+    error = None
+    try:
+        removed = unregister(ctx)
+    except Fail as exc:
+        removed, error = False, exc
+    entry = f"NOT removed ({error})" if error else ("removed" if removed else "was not there")
+    print(f"MCP entry {entry}; session file {'deleted' if had else 'was not there'}.")
+    print("Also end the session in Telegram > Settings > Devices.")
+    if ctx.restart_hint and (removed or had):
+        print(f"Restart the agent: {ctx.restart_hint}")
+    return 1 if error else 0
+
+
+def cmd_upgrade(force: bool) -> int:
+    if current_dir() is None and not force:
+        print("telegram-mcp is not set up here; nothing to upgrade")
+        return 0
+    dest = install_pinned()
+    print(f"telegram-mcp at {dest.name[:12]}")
+    return 0
+
+
+def cmd_run(secrets_dir: Path) -> int:
+    values = load_session(secrets_dir / SESSION_FILE)
+    version = current_dir()
+    if version is None:
+        raise Fail("telegram-mcp is not installed; run agent-telegram upgrade --force")
+    python = str(version / ".venv" / "bin" / "python")
+    env = minimal_env({
+        **values,
+        "MCP_TRANSPORT": "stdio",
+        "TELEGRAM_ENV_FILE": str(version / "empty.env"),
+    })
+    os.chdir(version / "src")
+    os.execve(python, [python, "main.py"], env)
+    return 1  # not reached
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agent-telegram", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("cmd", choices=["setup", "status", "remove", "upgrade", "register", "run"])
+    parser.add_argument("--runtime", choices=["claude", "codex"])
+    parser.add_argument("--plugin-dir")
+    parser.add_argument("--codex-home")
+    parser.add_argument("--secrets-dir")
+    parser.add_argument("--restart-hint")
+    parser.add_argument("--force", action="store_true", help="upgrade: install even if not set up")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.cmd == "run":
+            if not args.secrets_dir:
+                raise Fail("run needs --secrets-dir")
+            return cmd_run(Path(args.secrets_dir))
+        if args.cmd == "upgrade":
+            return cmd_upgrade(args.force)
+        ctx = resolve_context(args)
+        if args.cmd == "setup":
+            return cmd_setup(ctx)
+        if args.cmd == "status":
+            return cmd_status(ctx)
+        if args.cmd == "remove":
+            return cmd_remove(ctx)
+        load_session(ctx.session_path)
+        register(ctx)
+        print("MCP entry written")
+        return 0
+    except Fail as exc:
+        print(f"agent-telegram: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nstopped", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -210,12 +210,19 @@ def check_registry(src: Source, pins: dict[str, str], fetch: FetchJson) -> Row:
     return Row(src.item, src.key, pinned, latest, status, src.changelog)
 
 
-def check_last30days(pins: dict[str, str], git: Git) -> Row:
-    """Compare the last30days commit pin with the commit of its newest stable tag."""
-    repo, old = pins.get("LAST30DAYS_REPO", ""), pins.get("LAST30DAYS_COMMIT", "")
-    base = Row("last30days", "LAST30DAYS_COMMIT", old[:SHORT_SHA], "?", "", repo)
+COMMIT_PINS: tuple[tuple[str, str], ...] = (
+    ("last30days", "LAST30DAYS"),
+    ("telegram-mcp", "TELEGRAM_MCP"),
+)
+
+
+def check_commit_pin(item: str, prefix: str, pins: dict[str, str], git: Git) -> Row:
+    """Compare a <PREFIX>_REPO/<PREFIX>_COMMIT pin with the commit of its newest stable tag."""
+    key = f"{prefix}_COMMIT"
+    repo, old = pins.get(f"{prefix}_REPO", ""), pins.get(key, "")
+    base = Row(item, key, old[:SHORT_SHA], "?", "", repo)
     if not repo or not SHA.match(old):
-        base.status = "error: no valid LAST30DAYS_REPO/COMMIT pin"
+        base.status = f"error: no valid {prefix}_REPO/COMMIT pin"
         return base
     try:
         found = git.latest_tag(repo)
@@ -231,13 +238,18 @@ def check_last30days(pins: dict[str, str], git: Git) -> Row:
             base.status = "skipped: pin is not an ancestor of the newest tag"
             return base
     except Exception as exc:
-        log.warning("last30days: %s", exc)
+        log.warning("%s: %s", item, exc)
         base.status = f"error: {exc}"[:120]
         return base
     base.status = "bumped"
     base.changes = f"{repo}/compare/{old[:SHORT_SHA]}...{new[:SHORT_SHA]}"
     base.latest = f"{tag} ({new})"
     return base
+
+
+def check_last30days(pins: dict[str, str], git: Git) -> Row:
+    """Compare the last30days commit pin with the commit of its newest stable tag."""
+    return check_commit_pin("last30days", "LAST30DAYS", pins, git)
 
 
 def check_dashi(pin_path: Path, git: Git) -> Row:
@@ -319,7 +331,7 @@ def check_all(path: Path, fetch: FetchJson, git: Git, dry_run: bool = False,
     """
     pins = read_pins(path)
     rows = [check_registry(src, pins, fetch) for src in SOURCES]
-    rows.append(check_last30days(pins, git))
+    rows.extend(check_commit_pin(item, prefix, pins, git) for item, prefix in COMMIT_PINS)
     rows.append(check_doctor_bot(pins, git))
     if dashi_pin is not None:
         rows.append(check_dashi(dashi_pin, git))
@@ -327,7 +339,7 @@ def check_all(path: Path, fetch: FetchJson, git: Git, dry_run: bool = False,
     for row in rows:
         if row.status == "bumped":
             updates[row.key] = row.latest.split(" (")[-1].rstrip(")") \
-                if row.key == "LAST30DAYS_COMMIT" else row.latest
+                if row.key.endswith("_COMMIT") else row.latest
     if updates and not dry_run:
         write_pins(path, updates)
     return rows, bool(updates)

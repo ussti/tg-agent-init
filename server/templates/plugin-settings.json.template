@@ -45,6 +45,12 @@
         "hooks": [
           { "type": "command", "command": "CLAUDE_PROJECT_DIR={{AGENT_HOME}} {{AGENT_WS}}/hooks/protect-files.sh", "timeout": 5 }
         ]
+      },
+      {
+        "matcher": "mcp__telegram__.*",
+        "hooks": [
+          { "type": "command", "command": "{{AGENT_WS}}/hooks/telegram-confirm.py || { echo 'telegram-confirm failed: Telegram account action blocked' >&2; exit 2; }", "timeout": 10 }
+        ]
       }
     ],
     "PostToolUse": [

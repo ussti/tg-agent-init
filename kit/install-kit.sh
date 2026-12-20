@@ -73,6 +73,15 @@ append_web_rule() {
 }
 append_web_rule
 
+# Owner's-Telegram-account rule: harmless while the account is not connected, and in
+# place the moment `agent-telegram setup` connects it. Heading = idempotency guard.
+append_telegram_rule() {
+  local rules="$AGENT_WS/core/rules.md"
+  [ -f "$rules" ] || return 0
+  grep -q "^## Owner's Telegram account" "$rules" || cat "$KIT/rules/telegram-account.md" >> "$rules"
+}
+append_telegram_rule
+
 # Tool map: the kit table is appended to tools/TOOLS.md once (core/templates is overwritten
 # by sync-core, so the table cannot live there); the heading is the idempotency guard.
 append_tools_map() {
@@ -252,6 +261,12 @@ install_deps() {
     relink_last30days
   else
     warn "last30days not installed at the pinned commit; the skill tells the agent how to fix it"
+  fi
+
+  # The owner's Telegram account (optional): only where it was set up, move to the pin.
+  if [ -L "$KIT/vendor/telegram-mcp/current" ]; then
+    try python3 "$KIT/bin/agent-telegram" upgrade \
+      || warn "telegram-mcp not moved to the pinned version; later: $KIT/bin/agent-telegram upgrade"
   fi
 }
 
