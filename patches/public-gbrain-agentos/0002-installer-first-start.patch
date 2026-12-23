@@ -1,0 +1,53 @@
+Installer: make a first install on a clean server actually start.
+
+Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
+- step 5 (rsync --delete) removed the empty vault/ created in step 4, so every
+  unit with vault/ in ReadWritePaths died with 226/NAMESPACE. A re-run would
+  also have wiped a vault with notes in it. vault/ and .cache/ are excluded.
+- step 11 ran as the service user with root's HOME, so the model download hit
+  /root/.cache and failed. It now gets its own HOME and HF_HOME.
+- fastembed reads FASTEMBED_CACHE_PATH, not FASTEMBED_CACHE_DIR: services
+  ignored the pre-downloaded model and fetched it into a private /tmp on
+  every restart. The services' env file now sets the name fastembed knows.
+
+--- a/scripts/install.sh
++++ b/scripts/install.sh
+@@ -152,7 +152,8 @@
+   "$ETC_DIR" \
+   "$LOG_DIR" \
+   "$STATE_DIR" \
+-  "$STATE_DIR/fastembed"
++  "$STATE_DIR/fastembed" \
++  "$STATE_DIR/huggingface"
+ 
+ chmod 700 "$INSTALL_DIR/secrets" "$ETC_DIR"
+ 
+@@ -170,6 +171,8 @@
+     --exclude '.venv' \
+     --exclude '__pycache__' \
+     --exclude '*.pyc' \
++    --exclude '/vault/' \
++    --exclude '/.cache/' \
+     --exclude '.env' \
+     --exclude 'secrets/' \
+     "$REPO_ROOT/" "$INSTALL_DIR/"
+@@ -267,6 +270,8 @@
+ LOG_DIR=$LOG_DIR
+ STATE_DIR=$STATE_DIR
+ FASTEMBED_CACHE_DIR=$STATE_DIR/fastembed
++FASTEMBED_CACHE_PATH=$STATE_DIR/fastembed
++HF_HOME=$STATE_DIR/huggingface
+ EOF
+ # Bind MCP servers to loopback only (Caddy fronts them). Kept out of the
+ # heredoc above so a re-run's `cat >` overwrite is followed by exactly one
+@@ -345,8 +350,8 @@
+ 
+ FASTEMBED_MODEL="${FASTEMBED_MODEL:-intfloat/multilingual-e5-large}"
+ if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then
+-  FASTEMBED_CACHE_DIR="$STATE_DIR/fastembed" \
+-    sudo -E -u "$SERVICE_USER" "$INSTALL_DIR/.venv/bin/python" \
++  FASTEMBED_CACHE_PATH="$STATE_DIR/fastembed" HF_HOME="$STATE_DIR/huggingface" \
++    sudo -E -H -u "$SERVICE_USER" "$INSTALL_DIR/.venv/bin/python" \
+       -c "from fastembed import TextEmbedding; TextEmbedding('$FASTEMBED_MODEL', cache_dir='$STATE_DIR/fastembed'); print('fastembed model ready')" \
+     || log "WARNING: fastembed pre-download failed (recall-mcp will retry on first call)"
+ else

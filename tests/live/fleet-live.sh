@@ -53,6 +53,13 @@ nohup python3 /tmp/hooks.py >/tmp/hooks.out 2>&1 &
 echo "== the exact commands from the guide"
 apt-get install -y patch >/dev/null
 echo 'agent ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/agent-fleet && chmod 440 /etc/sudoers.d/agent-fleet
+echo "== an install that breaks half-way, then a plain re-run"
+printf '[global]\nindex-url = http://127.0.0.1:9/simple\nretries = 0\n' > /etc/pip.conf
+if echo | su - agent -c 'cd ~/tg-agent-init && ./install-fleet.sh' > /tmp/broken.log 2>&1; then
+  echo "RESULT broken install did not fail"; exit 1
+fi
+tail -3 /tmp/broken.log
+rm /etc/pip.conf
 start=$SECONDS
 echo | su - agent -c 'cd ~/tg-agent-init && ./install-fleet.sh'
 echo "RESULT install seconds: $((SECONDS - start))"

@@ -23,6 +23,8 @@ KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly KIT_DIR
 readonly MIN_RAM_MB=3800
 readonly WARN_RAM_MB=7000
+# Recall opens its port only after loading the model.
+readonly SMOKE_WAIT_S=180
 readonly BACKUP_HOUR=3
 readonly BACKUP_MINUTE=17
 readonly BRAIN_SCOPES="10-strategy,10-system,20-daily,20-metrics,30-decisions,40-projects,50-external,50-knowledge,60-tasks,70-runbooks,80-error-patterns,90-inbox,slots"
@@ -52,6 +54,8 @@ DROPIN_DIR="$SYSTEMD_DIR/$WORKER_UNIT.d"
 DROPIN_FILE="$DROPIN_DIR/tg-agent-fleet.conf"
 FLEET_ENV="$GBRAIN_ETC_DIR/fleet.env"
 MARKER="$GBRAIN_ETC_DIR/tg-agent-fleet.marker"
+# Exists only while this script installs the brain; a re-run finishes the job.
+INSTALLING="$GBRAIN_ETC_DIR/tg-agent-fleet.installing"
 BRAIN_PY="$GBRAIN_DIR/.venv/bin/python"
 ISSUE_TOKEN="$GBRAIN_DIR/scripts/issue-agent-token.py"
 
@@ -194,7 +198,13 @@ fi
 # ---------------------------------------------------------------- brain
 brain_present() { as_brain_user test -x "$BRAIN_PY" && as_brain_user test -f "$ISSUE_TOKEN"; }
 
-if brain_present; then
+resume=0
+if as_root test -f "$INSTALLING"; then
+  resume=1
+  say "the previous brain install did not finish: continuing it"
+fi
+
+if [ "$resume" = "0" ] && brain_present; then
   if as_root test -f "$MARKER"; then
     say "brain already installed by this kit at $GBRAIN_DIR"
   elif [ "$USE_EXISTING" = "1" ]; then
@@ -215,7 +225,7 @@ if brain_present; then
 else
   # A half-present brain is not a fresh server: upstream's installer would
   # rsync --delete over it (vault included) and reset the database password.
-  if as_root test -e "$GBRAIN_DIR"; then
+  if [ "$resume" = "0" ] && as_root test -e "$GBRAIN_DIR"; then
     die "$GBRAIN_DIR exists but $BRAIN_PY or $ISSUE_TOKEN is missing: repair or move it away first"
   fi
   mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
@@ -227,10 +237,13 @@ else
   # The upstream installer runs as root and may leave root-owned files here.
   trap 'as_root rm -rf "$build_root"' EXIT
   bash "$KIT_DIR/scripts/build-gbrain.sh" "$build_root/gbrain"
+  as_root mkdir -p -m 700 "$GBRAIN_ETC_DIR"
+  as_root touch "$INSTALLING"
   as_root bash "$build_root/gbrain/scripts/install.sh"
   brain_present || die "brain install finished but $BRAIN_PY or $ISSUE_TOKEN is missing"
   printf 'installed by tg-agent-init install-fleet.sh on %s\n' "$(date -Is)" \
     | as_root tee "$MARKER" >/dev/null
+  as_root rm -f "$INSTALLING"
   as_root rm -rf "$build_root"
   trap - EXIT
 fi
@@ -404,6 +417,20 @@ SMOKE_CALLS=(
   "$RECALL_PORT:recent:{\"scope\":\"30-decisions\",\"limit\":1}"
   "$SWARM_PORT:stats:{}"
 )
+# smoke_call URL TOOL ARGS (token on stdin): retry while the server is still
+# starting; any other failure is final. All calls share one deadline.
+smoke_deadline=$((SECONDS + SMOKE_WAIT_S))
+smoke_call() {
+  local token reason
+  IFS= read -r token
+  while ! reason="$(printf '%s\n' "$token" | python3 "$KIT_DIR/server/fleet/mcp-smoke.py" "$@")"; do
+    if [[ "$reason" != "cannot reach"* ]] || [ "$SECONDS" -ge "$smoke_deadline" ]; then
+      printf '%s' "$reason"
+      return 1
+    fi
+    sleep 3
+  done
+}
 failed=0
 for a in "${AGENTS[@]}"; do
   token="$(read_conf "$(agent_val "$a" SECRETS_DIR)/channel.conf" GBRAIN_BEARER)"
@@ -413,7 +440,7 @@ for a in "${AGENTS[@]}"; do
     tool="${rest%%:*}" args="${rest#*:}"
     # Token on stdin, never in argv.
     if why="$(printf '%s\n' "$token" \
-        | python3 "$KIT_DIR/server/fleet/mcp-smoke.py" "http://127.0.0.1:$port/mcp" "$tool" "$args")"; then
+        | smoke_call "http://127.0.0.1:$port/mcp" "$tool" "$args")"; then
       say "  $a -> :$port $tool ok"
     else
       warn "  $a -> :$port $tool FAILED: ${why:-no reply}"
