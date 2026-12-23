@@ -1,0 +1,52 @@
+memory-mcp: give notes with non-Latin titles their own file.
+
+_slugify drops everything outside a-z0-9, so a fully Cyrillic title gave an
+empty slug: every such runbook went to 70-runbooks/.md and every such decision
+of one day to 30-decisions/<date>-.md, each write replacing the previous note
+in both the database and the vault. A title with non-Latin letters now gets a
+short hash of the title in its slug. Latin titles keep their old paths.
+
+--- a/services/memory_mcp/tools.py
++++ b/services/memory_mcp/tools.py
+@@ -176,7 +176,13 @@
+ 
+ def _slugify(title: str) -> str:
+     """Generate a URL-safe slug from a title."""
+-    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:MAX_SLUG_LENGTH]
++    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:MAX_SLUG_LENGTH]
++    if any(ch.isalnum() and not ch.isascii() for ch in title):
++        # Non-Latin letters are dropped above; without a hash of the title,
++        # different Cyrillic titles would share one path and overwrite each other.
++        digest = hashlib.sha256(title.strip().lower().encode("utf-8")).hexdigest()[:8]
++        slug = f"{slug[:MAX_SLUG_LENGTH - 9].strip('-')}-{digest}".strip("-")
++    return slug
+ 
+ 
+ def _today_iso() -> str:
+--- a/tests/test_memory_mcp.py
++++ b/tests/test_memory_mcp.py
+@@ -1,4 +1,5 @@
+ """Unit tests for memory-mcp helpers + shared auth/audit and adjacent modules."""
++import re
+ import hashlib
+ from datetime import datetime, timezone
+ from pathlib import Path
+@@ -108,6 +109,18 @@
+     def test_only_special_chars(self) -> None:
+         assert _slugify("!@#$%^&*()") == ""
+ 
++    def test_slugify_non_latin_titles_stay_distinct(self) -> None:
++        titles = ["Проверка памяти", "Перезапуск сервера", "Панель v2", "Отчет v2"]
++        slugs = [_slugify(t) for t in titles]
++        assert all(slugs) and len(set(slugs)) == len(titles)
++        assert _slugify(titles[0]) == slugs[0]
++        assert slugs[2].startswith("v2-")
++
++    def test_slugify_non_latin_is_ascii_and_bounded(self) -> None:
++        slug = _slugify("Очень long title " * 20)
++        assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", slug)
++        assert len(slug) <= 60
++
+ 
+ # -----------------------------------------------------------------------
+ # SHA256

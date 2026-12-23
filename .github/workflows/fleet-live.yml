@@ -3,8 +3,7 @@ name: fleet-live
 # Real install of the shared brain on a throwaway runner (apt, systemd, model).
 on:
   workflow_dispatch:
-  push:
-    branches: ['feature/fleet-live-check']
+  pull_request:
     paths:
       - 'install-fleet.sh'
       - 'scripts/build-gbrain.sh'

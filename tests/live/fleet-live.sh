@@ -90,6 +90,12 @@ async def main():
         print("RESULT tools on", port, "missing: " + " ".join(sorted(missing)) if missing else "ok")
         if missing: sys.exit(1)
     print("WRITE", (await call("alpha", 8767, "create_decision_note", {"title": "Проверка общей памяти", "body": "Кодовое слово проверки общей памяти: ананас. Живая проверка установки: второй агент должен видеть эту запись.", "tags": ["проверка"]}))[:400])
+    # Two Russian titles must stay two notes: they used to share one path.
+    paths = [await call("alpha", 8767, "create_runbook_note", {"title": t, "body": t, "tags": ["проверка"]})
+             for t in ("Перезапуск сервера", "Обновление панели")]
+    ok = len(set(paths)) == 2 and all(p.startswith("created: ") for p in paths)
+    print("RESULT Russian titles", "ok" if ok else "COLLIDE", paths)
+    if not ok: sys.exit(1)
     print("NOTIFY", (await call("alpha", 8766, "notify", {"to_agent": "beta", "payload": {"title": "Проверка связи", "body": "привет от alpha"}}))[:400])
     for i in range(24):
         out = await call("beta", 8768, "recall", {"query": "кодовое слово проверки общей памяти"})
@@ -110,4 +116,10 @@ for u in memory-mcp recall-mcp swarm-mcp swarm-worker ingest-worker; do
 done
 du -sh /opt/gbrain /var/lib/gbrain
 ss -tlnp | grep -E ':(80|443|8766|8767|8768|5432) ' || true
+# Nothing of the brain may listen outside this machine.
+if ss -tlnpH | awk '$4 !~ /^(127\.|\[::1\])/' | grep -E 'caddy|postgres|:(8766|8767|8768|5432) '; then
+  echo "RESULT brain port is open to the network"; rc=1
+else
+  echo "RESULT no public ports"
+fi
 exit "$rc"

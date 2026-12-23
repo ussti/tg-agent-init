@@ -51,3 +51,5 @@ Refreshing upstream: `scripts/update-vendor.sh` (keeps the old tree if any patch
 | Patch | Change |
 |---|---|
 | 0001 swarm-worker-drop-agentid | The swarm worker no longer sends `agentId` in the webhook body: the dashi-plugin webhook treats it as a routing key and answers 404 for any value but its own. The worker test asserts the field is absent. |
+| 0002 installer-first-start | The installer keeps `vault/` and the model cache on re-runs, downloads the model as the service user into the folder the services read, enables all MCP tools, installs Caddy only when `DOMAIN` is set, and drops a smoke test that always failed. |
+| 0003 memory-non-latin-titles | A note title with non-Latin letters gets a short hash in its file name; before, such notes shared one path and overwrote each other. Tests added. |

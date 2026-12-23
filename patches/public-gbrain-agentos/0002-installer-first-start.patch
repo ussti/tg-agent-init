@@ -15,10 +15,31 @@ Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
 - step 15 posted tools/list without a session; the servers always answer 400,
   so every good install ended with "3 service(s) failed". install-fleet.sh runs
   the real check with each agent's token.
+- caddy was installed even without DOMAIN, where step 13 never configures it:
+  its welcome page sat on port 80 of the public address. Now only with DOMAIN.
 
 --- a/scripts/install.sh
 +++ b/scripts/install.sh
-@@ -152,7 +152,8 @@
+@@ -111,7 +111,8 @@
+ fi
+ 
+ # Caddy stable from cloudsmith (Ubuntu universe has very old Caddy v2.4).
+-if [ ! -f /etc/apt/sources.list.d/caddy-stable.list ]; then
++# Without a domain it would only hold port 80 open to the internet.
++if [ -n "${DOMAIN:-}" ] && [ ! -f /etc/apt/sources.list.d/caddy-stable.list ]; then
+   log "adding caddy stable apt repo"
+   apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl
+   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+@@ -124,7 +125,7 @@
+ apt-get install -y --no-install-recommends \
+   python3.11 python3.11-venv python3.11-dev \
+   postgresql-16 postgresql-16-pgvector \
+-  caddy \
++  ${DOMAIN:+caddy} \
+   git curl jq ca-certificates gettext-base build-essential libpq-dev
+ 
+ log "apt install done"
+@@ -152,7 +153,8 @@
    "$ETC_DIR" \
    "$LOG_DIR" \
    "$STATE_DIR" \
@@ -28,7 +49,7 @@ Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
  
  chmod 700 "$INSTALL_DIR/secrets" "$ETC_DIR"
  
-@@ -170,6 +171,8 @@
+@@ -170,6 +172,8 @@
      --exclude '.venv' \
      --exclude '__pycache__' \
      --exclude '*.pyc' \
@@ -37,7 +58,7 @@ Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
      --exclude '.env' \
      --exclude 'secrets/' \
      "$REPO_ROOT/" "$INSTALL_DIR/"
-@@ -267,6 +270,9 @@
+@@ -267,6 +271,9 @@
  LOG_DIR=$LOG_DIR
  STATE_DIR=$STATE_DIR
  FASTEMBED_CACHE_DIR=$STATE_DIR/fastembed
@@ -47,7 +68,7 @@ Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
  EOF
  # Bind MCP servers to loopback only (Caddy fronts them). Kept out of the
  # heredoc above so a re-run's `cat >` overwrite is followed by exactly one
-@@ -345,8 +351,8 @@
+@@ -345,8 +352,8 @@
  
  FASTEMBED_MODEL="${FASTEMBED_MODEL:-intfloat/multilingual-e5-large}"
  if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then
@@ -58,7 +79,7 @@ Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
        -c "from fastembed import TextEmbedding; TextEmbedding('$FASTEMBED_MODEL', cache_dir='$STATE_DIR/fastembed'); print('fastembed model ready')" \
      || log "WARNING: fastembed pre-download failed (recall-mcp will retry on first call)"
  else
-@@ -429,17 +435,7 @@
+@@ -429,17 +436,7 @@
  
  note "15. smoke test"
  
