@@ -79,13 +79,16 @@ async def call(a, port, tool, args):
     async with streamablehttp_client(f"http://127.0.0.1:{port}/mcp", headers={"Authorization": "Bearer " + tok(a)}) as (r, w, _):
         async with ClientSession(r, w) as s:
             await s.initialize()
-            if tool == "schemas":
-                for t in (await s.list_tools()).tools: print(t.name, json.dumps(t.inputSchema)[:900])
-                return ""
+            if tool == "names":
+                return " ".join(t.name for t in (await s.list_tools()).tools)
             res = await s.call_tool(tool, args)
             return " ".join(getattr(c, "text", "") for c in res.content)
 async def main():
-    await call("alpha", 8766, "schemas", {})
+    for port, need in ((8767, {"create_decision_note", "create_runbook_note", "create_error_pattern_note"}),
+                       (8768, {"recall"}), (8766, {"notify", "ack", "escalate", "list_my_pending"})):
+        missing = need - set((await call("alpha", port, "names", {})).split())
+        print("RESULT tools on", port, "missing: " + " ".join(sorted(missing)) if missing else "ok")
+        if missing: sys.exit(1)
     print("WRITE", (await call("alpha", 8767, "create_decision_note", {"title": "Проверка общей памяти", "body": "Кодовое слово проверки общей памяти: ананас. Живая проверка установки: второй агент должен видеть эту запись.", "tags": ["проверка"]}))[:400])
     print("NOTIFY", (await call("alpha", 8766, "notify", {"to_agent": "beta", "payload": {"title": "Проверка связи", "body": "привет от alpha"}}))[:400])
     for i in range(24):

@@ -9,6 +9,12 @@ Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
 - fastembed reads FASTEMBED_CACHE_PATH, not FASTEMBED_CACHE_DIR: services
   ignored the pre-downloaded model and fetched it into a private /tmp on
   every restart. The services' env file now sets the name fastembed knows.
+- the servers start with GBRAIN_TOOLS=core, which hides tools the team rules
+  and the smoke rely on (runbook/error notes, slots, escalate, list_my_pending,
+  stats). The services' env file now asks for all of them.
+- step 15 posted tools/list without a session; the servers always answer 400,
+  so every good install ended with "3 service(s) failed". install-fleet.sh runs
+  the real check with each agent's token.
 
 --- a/scripts/install.sh
 +++ b/scripts/install.sh
@@ -31,16 +37,17 @@ Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
      --exclude '.env' \
      --exclude 'secrets/' \
      "$REPO_ROOT/" "$INSTALL_DIR/"
-@@ -267,6 +270,8 @@
+@@ -267,6 +270,9 @@
  LOG_DIR=$LOG_DIR
  STATE_DIR=$STATE_DIR
  FASTEMBED_CACHE_DIR=$STATE_DIR/fastembed
 +FASTEMBED_CACHE_PATH=$STATE_DIR/fastembed
 +HF_HOME=$STATE_DIR/huggingface
++GBRAIN_TOOLS=all
  EOF
  # Bind MCP servers to loopback only (Caddy fronts them). Kept out of the
  # heredoc above so a re-run's `cat >` overwrite is followed by exactly one
-@@ -345,8 +350,8 @@
+@@ -345,8 +351,8 @@
  
  FASTEMBED_MODEL="${FASTEMBED_MODEL:-intfloat/multilingual-e5-large}"
  if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then
@@ -51,3 +58,22 @@ Found by tests/live/fleet-live.sh on clean Ubuntu 22.04 and 24.04:
        -c "from fastembed import TextEmbedding; TextEmbedding('$FASTEMBED_MODEL', cache_dir='$STATE_DIR/fastembed'); print('fastembed model ready')" \
      || log "WARNING: fastembed pre-download failed (recall-mcp will retry on first call)"
  else
+@@ -429,17 +435,7 @@
+ 
+ note "15. smoke test"
+ 
+-if [ -x "$INSTALL_DIR/scripts/smoke-test.sh" ]; then
+-  if MCP_MEMORY_PORT="$MCP_MEMORY_PORT" MCP_RECALL_PORT="$MCP_RECALL_PORT" \
+-     MCP_SWARM_PORT="$MCP_SWARM_PORT" \
+-     bash "$INSTALL_DIR/scripts/smoke-test.sh"; then
+-    log "smoke test passed"
+-  else
+-    log "WARNING: smoke test failed — check journalctl -u gbrain-*"
+-  fi
+-else
+-  log "smoke test script missing — skipping"
+-fi
++log "skipped: install-fleet.sh checks every server with each agent's token"
+ 
+ # ---------------------------------------------------------------------------
+ # 16. Done
