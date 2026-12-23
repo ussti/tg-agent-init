@@ -1073,11 +1073,11 @@ check "no .orig/.rej left in the build" \
   bash -c "[ -z \"\$(find '$GB_BUILD' -name '*.orig' -o -name '*.rej')\" ]"
 if [ -n "${GBRAIN_TEST_PYTHON:-}" ]; then
   (cd "$GB_BUILD" && PYTHONDONTWRITEBYTECODE=1 "$GBRAIN_TEST_PYTHON" -m pytest -q -p no:cacheprovider \
-     tests/test_swarm_worker_hmac.py > "$WORK/gbrain-pytest.log" 2>&1) \
-    && ok "upstream worker tests ($(grep -oE '[0-9]+ passed' "$WORK/gbrain-pytest.log"))" \
-    || { bad "upstream worker tests"; tail -5 "$WORK/gbrain-pytest.log"; }
+     tests/test_swarm_worker_hmac.py tests/test_memory_mcp.py > "$WORK/gbrain-pytest.log" 2>&1) \
+    && ok "upstream worker and memory tests ($(grep -oE '[0-9]+ passed' "$WORK/gbrain-pytest.log"))" \
+    || { bad "upstream worker and memory tests"; tail -5 "$WORK/gbrain-pytest.log"; }
 else
-  echo "  skip upstream worker tests (set GBRAIN_TEST_PYTHON)"
+  echo "  skip upstream worker and memory tests (set GBRAIN_TEST_PYTHON)"
 fi
 
 echo "== 6. install-fleet end-to-end"

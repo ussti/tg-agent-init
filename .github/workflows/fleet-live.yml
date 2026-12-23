@@ -1,0 +1,36 @@
+name: fleet-live
+
+# Real install of the shared brain on a throwaway runner (apt, systemd, model).
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'install-fleet.sh'
+      - 'scripts/build-gbrain.sh'
+      - 'server/fleet/**'
+      - 'vendor/public-gbrain-agentos/**'
+      - 'patches/public-gbrain-agentos/**'
+      - 'tests/live/**'
+      - '.github/workflows/fleet-live.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Remove the runner's own Postgres
+        run: |
+          sudo systemctl stop postgresql || true
+          sudo apt-get purge -y 'postgresql*' >/dev/null
+          sudo find /etc/postgresql /var/lib/postgresql -mindepth 1 -delete 2>/dev/null || true
+      - run: sudo --preserve-env=CI bash tests/live/fleet-live.sh
+      - if: failure()
+        run: sudo journalctl -u 'gbrain-*' -n 120 --no-pager

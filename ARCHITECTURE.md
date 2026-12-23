@@ -136,6 +136,11 @@ agent B ─ MCP ──▶│                                   gbrain-swarm-work
   coordinator.
 - Patch 0001 removes `agentId` from the worker's webhook body; without it every delivery
   to a dashi webhook gets 404. install-fleet refuses a brain that lacks it.
+- Patch 0002 makes upstream's first install start on a clean server and sets
+  `GBRAIN_TOOLS=all`: upstream's default `core` hides tools the team rules rely on.
+  Patch 0003 keeps notes with non-Latin titles in separate files.
+- `/etc/gbrain/tg-agent-fleet.installing` marks an unfinished first install, so a plain
+  re-run resumes it instead of refusing the half-built folder.
 - `core/rules.md` of each agent gets a block between `team-layer:start/end` markers,
   rendered from `server/templates/team-rules.md`; a re-run replaces it in place.
 - Team state: `~/.config/tg-agent/fleet.conf` (`FLEET_AGENTS`, `FLEET_COORDINATOR`).
@@ -185,3 +190,7 @@ tool error): tokens, `.mcp.json`, rules block, `fleet.env`, drop-in, cron, smoke
 live and dead tokens, idempotent re-run, rotation, adoption of an existing brain and
 every refusal, including that refusals issue no tokens.
 `--with-plugin` adds the plugin build, typecheck and its test suite.
+
+`tests/live/fleet-live.sh` (workflow `fleet-live`, CI runners only) runs install-fleet for
+real on Ubuntu 22.04 and 24.04: apt, Postgres, systemd, the embedding model, two stub
+agents, a broken install and its re-run, recall across agents, task delivery, backup.
