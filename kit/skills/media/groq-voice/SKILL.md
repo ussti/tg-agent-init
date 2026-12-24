@@ -9,19 +9,28 @@ Transcribes audio to text using Groq's hosted Whisper. Fast and cheap.
 
 ## Setup (one-time)
 
-Get a free key at https://console.groq.com/keys and export it:
+The owner adds a free key (https://console.groq.com/keys) in the server terminal:
 
 ```bash
-export GROQ_API_KEY="your-key"
+agent-keys add groq
 ```
 
-Without the key the skill is inert (it will tell you to set it) — nothing else breaks.
+Without the key the skill is inert: the script says so and exits 1. Tell the owner that
+exact command; never ask for the key in chat.
 
 ## Usage
 
 ```bash
-bash scripts/transcribe.sh /path/to/audio.m4a            # default model
+bash scripts/transcribe.sh /path/to/voice.oga            # default model, Russian
 bash scripts/transcribe.sh /path/to/audio.mp3 whisper-large-v3
+GROQ_VOICE_LANG=en bash scripts/transcribe.sh talk.m4a    # other language
+GROQ_VOICE_LANG=auto bash scripts/transcribe.sh talk.m4a  # let Whisper detect it
 ```
 
-Supports the formats Whisper accepts (m4a, mp3, wav, ogg, webm, …). Output is plain text on stdout.
+- Language defaults to `ru`: auto-detection often misfires on short voice notes and
+  returns a wrong-language guess. Set `GROQ_VOICE_LANG` when the speaker uses another language.
+- Telegram voice notes come as `.oga`. Groq rejects that extension, so the script uploads
+  the same bytes under an `.ogg` name; nothing to convert by hand.
+- Other formats Whisper accepts: m4a, mp3, mp4, wav, ogg, opus, webm, flac.
+- Output is plain text on stdout. On an API error it prints «Groq request failed» and exits 1:
+  quote that to the owner instead of guessing.
