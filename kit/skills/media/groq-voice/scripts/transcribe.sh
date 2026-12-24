@@ -7,6 +7,14 @@ FILE="${1:?usage: transcribe.sh <audio-file> [model]}"
 MODEL="${2:-whisper-large-v3-turbo}"
 [ -f "$FILE" ] || { echo "no such file: $FILE" >&2; exit 1; }
 
+# Groq rejects the .oga extension (Telegram voice) with 400; same bytes as .ogg work.
+if [[ "${FILE,,}" == *.oga ]]; then
+  TMP_OGG="$(mktemp --suffix=.ogg)"
+  trap 'rm -f "$TMP_OGG"' EXIT
+  cp "$FILE" "$TMP_OGG"
+  FILE="$TMP_OGG"
+fi
+
 curl -sS --fail https://api.groq.com/openai/v1/audio/transcriptions \
   -H "Authorization: Bearer ${GROQ_API_KEY}" \
   -F "file=@${FILE}" \

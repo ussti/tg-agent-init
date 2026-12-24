@@ -38,14 +38,32 @@ bot_token="$(conf_value "$(channel_conf)" TELEGRAM_BOT_TOKEN)"
 [ -n "$bot_token" ] || { log "SKIP: bot token unreadable"; exit 0; }
 
 message="[${AGENT_NAME:-agent} / $SOURCE_TAG] ${TEXT:0:$MAX_TEXT_CHARS}"
+# check_answer JSON: succeed only on "ok": true; otherwise print why not.
+check_answer() {
+  python3 - "$1" <<'PY'
+import json, sys
+try:
+    answer = json.loads(sys.argv[1])
+except ValueError:
+    answer = None
+if not isinstance(answer, dict):
+    sys.exit(print("unreadable answer") or 1)
+if answer.get("ok") is not True:
+    sys.exit(print(str(answer.get("description", "no description"))[:200]) or 1)
+PY
+}
+
 # Token goes to curl through a config on stdin, so it never shows in ps output.
-if printf 'url = "%s/bot%s/sendMessage"\n' "$API_BASE" "$bot_token" \
-  | curl -sS --max-time 10 -o /dev/null -K - \
-      --data-urlencode "chat_id=$OWNER_CHAT_ID" --data-urlencode "text=$message"; then
+# Telegram puts a refusal (bot blocked, wrong chat) in the body while curl exits 0.
+reason="request failed"
+if response="$(printf 'url = "%s/bot%s/sendMessage"\n' "$API_BASE" "$bot_token" \
+  | curl -sS --max-time 10 -K - \
+      --data-urlencode "chat_id=$OWNER_CHAT_ID" --data-urlencode "text=$message")" \
+  && reason="$(check_answer "$response")"; then
   printf '%s %s\n' "$digest" "$now" >> "$STATE"
   tail -200 "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
   log "SENT: $SOURCE_TAG ${TEXT:0:40}"
 else
-  log "FAILED: $SOURCE_TAG ${TEXT:0:40}"
+  log "FAILED: $SOURCE_TAG ${TEXT:0:40} ($reason)"
   exit 1
 fi
