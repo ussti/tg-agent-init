@@ -86,6 +86,9 @@ if [ "$(id -u)" != "0" ]; then
     "! out=\$(bash '$KIT/prepare-server.sh' 2>&1) && echo \"\$out\" | grep -q 'run as root'"
 fi
 
+check "second agent on a shared tmux server" bash "$KIT/tests/second-agent.test.sh"
+check "notify-owner tests" bash "$KIT/tests/notify-owner.test.sh"
+check "groq-voice tests" bash "$KIT/tests/groq-voice.test.sh"
 check "ensure-swap tests" bash "$KIT/tests/ensure-swap.test.sh"
 check "auth-monitor tests" bash "$KIT/tests/auth-monitor.test.sh"
 check "update.sh pull with local edits" bash "$KIT/tests/update-pull.test.sh"

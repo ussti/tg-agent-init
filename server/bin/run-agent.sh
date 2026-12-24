@@ -137,11 +137,15 @@ sleep 2
 # 3. Fresh tmux session, fixed size so the TUI renders predictably.
 log "starting tmux session $SESSION"
 tmux new-session -d -s "$SESSION" -c "$WORKDIR" -x "$PANE_COLS" -y "$PANE_ROWS"
+# Agents of one user share the tmux server, whose global environment keeps the
+# TG_AGENT_CONF of whichever agent started it. Pin ours for later windows here;
+# the first pane already runs, so LAUNCH_CMD exports it there.
+tmux set-environment -t "$SESSION" TG_AGENT_CONF "$TG_AGENT_CONF"
 
 # 4. Launch the TUI. The pane sources agent.conf and the channel config itself;
 # the optional account OAuth token is a fallback for an expired per-agent login.
 KEYS_CONF="$(keys_conf)"
-LAUNCH_CMD="set -a; . '$TG_AGENT_CONF'; . '$CHANNEL_CONF'"
+LAUNCH_CMD="set -a; . '$TG_AGENT_CONF'; . '$CHANNEL_CONF'; TG_AGENT_CONF='$TG_AGENT_CONF'"
 [ -f "$KEYS_CONF" ] && LAUNCH_CMD+="; . '$KEYS_CONF'"
 LAUNCH_CMD+="; set +a"
 if dm_inbox_preflight; then
