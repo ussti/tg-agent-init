@@ -48,11 +48,15 @@ DEFAULT_TIMEOUT_S: float = 30.0
 DEFAULT_URL = "https://example.com"
 DEFAULT_YT_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 FIX_UPDATE = "re-run update.sh (it reinstalls the kit tools)"
+FIX_DRIVER = ("as root on the server: apt-get update && apt-get install -y libatomic1 "
+              "(update.sh cannot install system libraries)")
 FIX_GOOGLE = "agent-login google"
 FIX_RESTART = "restart the agent (the session loads keys.env only at start)"
 YT_NAME = "youtube-transcript (yt-dlp)"
 TYPING_NAME = "typing indicator"
 TYPING_ENV = "TELEGRAM_STATUS_SIMPLE_TYPING"
+# Playwright's bundled node died at start: a system library is missing.
+DRIVER_DEAD = re.compile(r"reading from the driver|error while loading shared libraries")
 TRUTHY = re.compile(r"^(1|true|yes|on)$", re.IGNORECASE)  # the plugin's own env parsing
 PLUGINS: tuple[str, ...] = (
     "superpowers@claude-plugins-official",
@@ -207,7 +211,8 @@ def check_crawl4ai(env: Env) -> Check:
         return Check("tools", name, NOT_CONNECTED, "crwl is not installed", FIX_UPDATE)
     proc = run(env, ["crwl", "crawl", env.url, "-o", "md"])
     if proc.returncode != 0 or not proc.stdout.strip():
-        return Check("tools", name, BROKEN, f"crawl failed, {failure(proc)}", FIX_UPDATE)
+        fix = FIX_DRIVER if DRIVER_DEAD.search(proc.stderr or "") else FIX_UPDATE
+        return Check("tools", name, BROKEN, f"crawl failed, {failure(proc)}", fix)
     return Check("tools", name, WORKS)
 
 

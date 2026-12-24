@@ -142,9 +142,11 @@ try() {
   return "$rc"
 }
 
-# Shared libraries headless Chrome needs and minimal server images lack. Root installs
+# Shared libraries headless Chrome and crawl4ai's bundled node (libatomic) need and
+# minimal server images lack. Root installs
 # them once (prepare-server.sh); the kit only checks, it never calls sudo.
-readonly BROWSER_LIBS=(libnss3.so libatk-bridge-2.0.so.0 libgbm.so.1 libxkbcommon.so.0 libasound.so.2)
+readonly BROWSER_LIBS=(libnss3.so libatk-bridge-2.0.so.0 libgbm.so.1 libxkbcommon.so.0 libasound.so.2
+  libatomic.so.1)
 LDCONFIG="${KIT_LDCONFIG:-$(command -v ldconfig || echo /sbin/ldconfig)}"
 
 # Print the browser libraries missing from the linker cache; empty when all are there
@@ -232,7 +234,7 @@ install_deps() {
   fi
   if [ "$browsers" = 1 ]; then
     libs="$(browser_libs_missing)"
-    [ -z "$libs" ] || warn "browsers will not start, system libraries missing: $libs. As root: ./prepare-server.sh $(id -un) (or just: npx -y playwright install-deps chromium)"
+    [ -z "$libs" ] || warn "browsers will not start, system libraries missing: $libs. As root: ./prepare-server.sh $(id -un) (or just: apt-get install -y libatomic1 && npx -y playwright install-deps chromium)"
   fi
 
   local dest tmp
