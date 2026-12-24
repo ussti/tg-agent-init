@@ -23,6 +23,7 @@ readonly CLAUDE_URL="https://claude.ai/install.sh"
 readonly APT_PACKAGES=(
   ca-certificates curl git jq tmux patch cron iproute2 openssl unzip
   python3 python3-venv pipx gh
+  libatomic1  # the node inside crawl4ai's Playwright; `install-deps chromium` skips it
 )
 
 say() { echo "[prepare] $*"; }

@@ -125,6 +125,22 @@ class SelfcheckTest(unittest.TestCase):
         self.assertIn("exit 3", rows["tools/agent-browser"]["why"])
         self.assertEqual(self.last_code, 1)
 
+    def test_crawl4ai_driver_that_cannot_start_names_the_root_fix(self) -> None:
+        for error in ("Connection closed while reading from the driver",
+                      "node: error while loading shared libraries: libatomic.so.1"):
+            with self.subTest(error=error):
+                self._install_fakes()
+                _write_exe(self.fake / "crwl", f"echo '{error}' >&2; exit 1\n")
+                row = self._by_name()["tools/crawl4ai"]
+                self.assertEqual(row["status"], sc.BROKEN)
+                self.assertIn("apt-get install -y libatomic1", row["fix"])
+
+    def test_crawl4ai_other_failure_keeps_the_update_fix(self) -> None:
+        self._install_fakes()
+        _write_exe(self.fake / "crwl", "echo 'net::ERR_NAME_NOT_RESOLVED' >&2; exit 1\n")
+        row = self._by_name()["tools/crawl4ai"]
+        self.assertEqual((row["status"], row["fix"]), (sc.BROKEN, sc.FIX_UPDATE))
+
     def test_plugin_switched_off_and_missing(self) -> None:
         self._install_fakes()
         (self.config / "settings.json").write_text(json.dumps(

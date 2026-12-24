@@ -77,6 +77,8 @@ else
   echo "  skip workflow shape (no PyYAML)"
 fi
 
+check "prepare-server installs libatomic1 (crawl4ai's bundled node needs it)" \
+  grep -qE '^ .*\blibatomic1\b' "$KIT/prepare-server.sh"
 check "prepare-server --help prints usage" bash -c \
   "bash '$KIT/prepare-server.sh' --help | grep -q 'Usage: prepare-server.sh'"
 if [ "$(id -u)" != "0" ]; then
@@ -176,7 +178,7 @@ chmod +x "$WORK/bin/node"
 cat > "$WORK/bin/ldconfig" <<'EOF'
 #!/usr/bin/env bash
 [ "${FAKE_LDCONFIG_EMPTY:-0}" = 1 ] && exit 0
-for l in libnss3.so libatk-bridge-2.0.so.0 libgbm.so.1 libxkbcommon.so.0 libasound.so.2; do
+for l in libnss3.so libatk-bridge-2.0.so.0 libgbm.so.1 libxkbcommon.so.0 libasound.so.2 libatomic.so.1; do
   printf '\t%s (libc6,x86-64) => /usr/lib/%s\n' "$l" "$l"
 done
 EOF
@@ -507,6 +509,7 @@ check "browsers download per user, never with system deps" bash -c \
 check "missing browser libraries: a warning naming prepare-server, install goes on" bash -c "
   out=\$(FAKE_LDCONFIG_EMPTY=1 HOME='$FAKE_HOME' bash '$WS/kit/install-kit.sh' '$WS' '$FAKE_HOME/.claude-agent-testbot' 2>&1 >/dev/null) \
   && grep -q 'system libraries missing: libnss3.so' <<< \"\$out\" \
+  && grep -q 'libatomic.so.1' <<< \"\$out\" \
   && grep -q 'prepare-server.sh' <<< \"\$out\""
 check "browser libraries present: no warning" bash -c "
   ! HOME='$FAKE_HOME' bash '$WS/kit/install-kit.sh' '$WS' '$FAKE_HOME/.claude-agent-testbot' 2>&1 >/dev/null \
